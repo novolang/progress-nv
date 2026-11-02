@@ -7,11 +7,6 @@ to novo-lang. It differs from both in three ways: the current time, the writer
 and the terminal width all arrive as arguments rather than being read inside the
 library.
 
-**Status: NOT IMPLEMENTED — interface only.** Every function is declared with
-its full signature, but every body is a `todo()` that panics when called. The
-package is published so its design can be reviewed and depended on before it is
-implemented. Version 0.1.0 will be the first working release.
-
 ## What it is
 
 A **bar** reports work whose total is known: 300 of 1000 files unpacked. A
@@ -101,8 +96,7 @@ fn main() [io, time]
         None    => println("unpacked ${list.len(items)} items")
 ```
 
-Build and test with `novo pkg build` and `novo test`. Today `novo test` fails on
-purpose: every test reaches a `not implemented` panic.
+Build and test with `novo pkg build` and `novo test`.
 
 ## What the package contains
 
@@ -249,11 +243,8 @@ novo test tests/progtmpl_tests.nv        # parsing a template, and the cell widt
 novo test tests/progstyle_tests.nv       # the glyphs and the spinner frame
 novo test tests/progdraw_tests.nv        # the throttle and the three modes
 novo test tests/progmulti_tests.nv       # the cursor movement
+novo test tests/progress_nv_edge_tests.nv  # a wide, a combining and a coloured label, and the branches the suites above do not reach
 ```
-
-`novo test` fails on purpose today. Every assertion reaches a `not implemented:
-progress-nv.<module>.<fn>` panic, because every body is a `todo()`. The tests
-are the specification the implementation will have to satisfy.
 
 The expected numbers are indicatif's and tqdm's own defaults: the smoothing
 window, the weight on the newest sample, the redraw interval, the arrangement of
@@ -267,40 +258,6 @@ argument, every draw in the suite goes into a buffer, and the suite asserts the
 exact bytes a frame contains with no terminal. Two assertions are worth naming
 on their own. A rendered line is exactly as many cells as it was given. Moving
 the cursor up zero lines writes no bytes at all.
-
-## Implementation status
-
-| Item | Implemented |
-| --- | --- |
-| `progstate.ProgUnit`, `.ProgPhase`, `.ProgSmoothing`, `.ProgSample`, `.ProgState` | declared |
-| `progstate.smoothing`, `.uniform_smoothing`, `.start`, `.start_spinner` | no |
-| `progstate.with_unit`, `.with_smoothing`, `.with_message`, `.with_length` | no |
-| `progstate.advance`, `.set_position`, `.finish`, `.abandon` | no |
-| `progstate.has_length`, `.is_running`, `.fraction`, `.remaining`, `.elapsed` | no |
-| `progstate.rate`, `.mean_rate`, `.eta`, `.eta_at`, `.has_eta`, `.last_sample` | no |
-| `progstate.eta_duration`, `.elapsed_duration` | no |
-| `progtmpl.ProgToken`, `.ProgTemplate`, `.ProgTmplError`, `impl Error for ProgTmplError` | declared |
-| `progtmpl.parse`, `.default_template`, `.field_names` | no |
-| `progtmpl.default_template_text`, `.default_spinner_text`, `.download_template_text` | no |
-| `progtmpl.render_into`, `.render`, `.render_token` | no |
-| `progtmpl.width_rule`, `.width_rule_cjk`, `.fixed_width`, `.flexible_width` | no |
-| `progtmpl.format_count`, `.format_rate`, `.format_seconds` | no |
-| `progstyle.ProgStyle` | declared |
-| `progstyle.style`, `.ascii`, `.spinner_only` | no |
-| `progstyle.with_chars`, `.with_partials`, `.with_ends`, `.with_spinner` | no |
-| `progstyle.bar`, `.bar_into`, `.filled_parts`, `.is_ascii` | no |
-| `progstyle.spinner_frame`, `.finished_frame`, `.abandoned_frame` | no |
-| `progdraw.ProgMode`, `.ProgTerm`, `.ProgTick` | declared |
-| `progdraw.term`, `.term_of`, `.plain`, `.silent`, `.tick`, `.tick_at` | no |
-| `progdraw.with_style`, `.with_width_rule`, `.with_milestone` | no |
-| `progdraw.should_redraw`, `.milestone_due`, `.frame_into`, `.clear_into` | no |
-| `progdraw.draw_to`, `.draw_if_due`, `.finish_to`, `.clear_to` | no |
-| `progdraw.now` | no |
-| `progmulti.ProgLine`, `.ProgMulti` | declared |
-| `progmulti.multi`, `.of`, `.add`, `.add_with`, `.update`, `.line`, `.line_count` | no |
-| `progmulti.retire_finished`, `.all_done`, `.height` | no |
-| `progmulti.move_up_into`, `.frame_all_into` | no |
-| `progmulti.draw_all_to`, `.draw_all_if_due`, `.finish_all_to`, `.clear_all_to` | no |
 
 ## Licence
 

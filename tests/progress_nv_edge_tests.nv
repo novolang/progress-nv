@@ -1,0 +1,757 @@
+// progress_nv_edge_tests.nv — the labels the oracle suites do not render.
+//
+// A LINE IS AS MANY CELLS AS IT WAS GIVEN, and the three labels below
+// are the ones that tell a cell count from a byte count: a wide one, a
+// combining one, and a coloured one.  Every oracle case renders an ASCII
+// label, where the two counts agree and a renderer that padded by
+// `str.len` would pass.
+//
+// The coloured case is the one that fails in the field rather than in
+// theory.  An escape sequence is several bytes and no columns at all, so
+// a bar that measured its line in bytes comes out SHORT by exactly the
+// number of escape bytes it emitted, and the line shivers as the colour
+// changes.  The assertions say the coloured line is the plain line with
+// the escape bytes inserted and nothing else moved: strip the escapes
+// and the two are the same string.
+//
+// THE SECOND HALF IS THE OTHER END OF THE SAME QUESTION.  The oracle
+// suites render the default template, in the default style, in TTY mode,
+// from states built by `start` and `advance` — so the branches *off* that
+// path are the ones nothing reaches: a spinner, a percentage with no
+// length to take it from, a field the default template does not carry, a
+// plain and a silent display, a state with no samples at all, and a
+// writer that refuses.  A branch nothing has run is a branch nothing has
+// ever checked, which is what these tests are for.
+
+use std.list
+use std.str
+use std.test
+use htdur
+use widths
+use vtparse
+use progdraw
+use progmulti
+use progstate
+use progstyle
+use progtmpl
+
+// The default template's line for this message, at this width.
+fn line_of(label: Str, columns: Int) -> Str
+    let st = progstate.with_message(progstate.start(1000, 1.0), label)
+    progtmpl.render(progtmpl.default_template(), st, progstyle.style(), columns,
+                    progtmpl.width_rule(), 1.0)
+
+// The cells a string occupies on a terminal.
+fn cells_of(text: Str) -> Int
+    widths.str_width(progtmpl.width_rule(), text)
+
+// The codepoint of one printable, or `fallback` for anything else.
+fn printed_code(a: vtparse.AnsiAction, fallback: Int) -> Int
+    match a
+        AnsiPrint(ch) => ch
+        _             => fallback
+
+// What a terminal would put on the screen for `text`: every escape
+// sequence dropped, every other byte kept as itself.
+fn printed_only(text: Str) -> Str
+    var p = vtparse.parser_new()
+    var out = ""
+    var i = 0
+    while i < str.len(text)
+        p = vtparse.feed(p, str.byte_at_or(text, i, 0))
+        i = i + 1
+        let ch = printed_code(vtparse.action_of(p), 0 - 1)
+        if ch >= 0
+            out = out + str.from_char(ch)
+    out
+
+// Whether `text` holds a line feed.
+fn has_newline(text: Str) -> Bool
+    match str.index(text, "\n")
+        Some(_) => true
+        None    => false
+
+// The parsed template, or the default one — so a template the parser
+// refuses shows up as a failed assertion rather than as a panic in the
+// middle of a run.
+fn parsed(text: Str) -> progtmpl.ProgTemplate
+    match progtmpl.parse(text)
+        Ok(t)  => t
+        Err(_) => progtmpl.default_template()
+
+// The message a refused template is answered with, or `""` when it
+// parsed.
+fn refusal_of(text: Str) -> Str
+    match progtmpl.parse(text)
+        Err(e) => e.message()
+        Ok(_)  => ""
+
+// A writer whose reader has gone: every write to a closed `Buffer` is
+// refused.  It is the one writer a draw function can be handed that
+// makes it answer an error instead of bytes, which is what the error
+// arms of those functions need.
+fn a_closed_writer() -> Buffer
+    let b = Buffer.new()
+    let _ = b.close()
+    b
+
+@test
+fn test_a_wide_label_keeps_the_line_at_the_width_it_was_given() [io]
+    let label = "世界"
+
+    test.case("two characters, four cells, six bytes")
+    test.assert(cells_of(label) == 4)
+    test.assert(str.len(label) == 6)
+
+    test.case("the line is exactly forty cells")
+    let line = line_of(label, 40)
+    test.assert(cells_of(line) == 40)
+
+    test.case("and a label of the same cell width in ASCII is two bytes shorter")
+    let ascii = line_of("abcd", 40)
+    test.assert(cells_of(ascii) == 40)
+    test.assert(str.len(line) == str.len(ascii) + 2)
+
+@test
+fn test_a_combining_mark_costs_no_cell() [io]
+    let label = "cafe\u{301}"
+
+    test.case("six bytes and four cells: the mark is a byte and not a column")
+    test.assert(str.len(label) == 6)
+    test.assert(cells_of(label) == 4)
+
+    test.case("so the line is forty cells, two bytes longer than the plain spelling")
+    test.assert(cells_of(line_of(label, 40)) == 40)
+    test.assert(str.len(line_of(label, 40)) == str.len(line_of("cafe", 40)) + 2)
+
+@test
+fn test_an_escape_sequence_costs_bytes_and_no_cells() [io]
+    let coloured = line_of("\e[31mred\e[0m", 40)
+    let plain = line_of("red", 40)
+
+    test.case("the escapes are nine bytes")
+    test.assert(str.len(coloured) == str.len(plain) + 9)
+
+    test.case("and no cells: a terminal shows the plain line")
+    test.assert(printed_only(coloured) == plain)
+    test.assert(cells_of(printed_only(coloured)) == 40)
+
+    test.case("which is what a byte-length padder gets wrong, by exactly nine")
+    test.assert(str.len(printed_only(coloured)) < str.len(coloured))
+
+@test
+fn test_a_label_too_long_for_the_line_is_cut_and_not_wrapped() [io]
+    let label = "a label that is far too long for a line of forty columns and then some"
+    let line = line_of(label, 40)
+
+    test.case("still forty cells")
+    test.assert(cells_of(line) == 40)
+
+    test.case("and no newline: a wrapped line is a multi-bar walking up the screen")
+    test.assert(not has_newline(line))
+    test.assert(not has_newline(line_of(label, 12)))
+
+@test
+fn test_a_terminal_narrower_than_the_template_gets_a_line_that_fits() [io]
+    // The default template's fixed fields are eighteen cells, so a
+    // terminal of eight has nothing left to take the excess out of — and
+    // a line wider than it is a line that wraps.
+    test.case("eight columns in, eight cells out")
+    test.assert(cells_of(line_of("", 8)) == 8)
+
+    test.case("and the same for a message that cannot shrink far enough")
+    test.assert(cells_of(line_of("a longer label here", 8)) == 8)
+
+    test.case("the fixed fields alone are wider than that")
+    let st = progstate.start(1000, 1.0)
+    test.assert(progtmpl.fixed_width(progtmpl.default_template(), st,
+                                     progstyle.style(), progtmpl.width_rule(),
+                                     1.0) > 8)
+
+@test
+fn test_the_two_width_rules_disagree_about_an_ambiguous_character() [io]
+    let ambiguous = "°"
+
+    test.case("one cell by default, two for a terminal that draws it wide")
+    test.assert(widths.str_width(progtmpl.width_rule(), ambiguous) == 1)
+    test.assert(widths.str_width(progtmpl.width_rule_cjk(), ambiguous) == 2)
+
+    test.case("and a line rendered under the wide rule fills the width under it")
+    let st = progstate.with_message(progstate.start(1000, 1.0), "10° 20°")
+    let line = progtmpl.render(progtmpl.default_template(), st, progstyle.style(),
+                               40, progtmpl.width_rule_cjk(), 1.0)
+    test.assert(widths.str_width(progtmpl.width_rule_cjk(), line) == 40)
+
+@test
+fn test_the_two_layout_measurements_add_up_to_the_width() [io]
+    let st = progstate.set_position(progstate.start(1000, 0.0), 250, 1.0)
+    let fixed = progtmpl.fixed_width(progtmpl.default_template(), st,
+                                     progstyle.style(), progtmpl.width_rule(), 1.0)
+    let flexible = progtmpl.flexible_width(progtmpl.default_template(), st,
+                                           progstyle.style(), 40,
+                                           progtmpl.width_rule(), 1.0)
+
+    test.case("the flexible field is what the fixed ones leave")
+    test.assert(fixed + flexible == 40)
+
+    test.case("and at a width too narrow for the fixed fields it is zero, not negative")
+    test.assert(progtmpl.flexible_width(progtmpl.default_template(), st,
+                                        progstyle.style(), 4,
+                                        progtmpl.width_rule(), 1.0) == 0)
+
+// ── the fields the default template does not carry ─────────────────────
+
+@test
+fn test_the_fields_the_default_template_does_not_carry() [io]
+    let st = progstate.set_position(progstate.start(1000, 0.0), 250, 1.0)
+    let style = progstyle.style()
+
+    test.case("{pos_of_len} is a field the parser knows")
+    test.assert(list.len(parsed("{pos_of_len}").tokens) == 1)
+
+    test.case("and renders as one count over the other, with no separators to grow it")
+    test.assert(progtmpl.render_token(ProgPosOfLen, st, style, 1.0) == "250/1000")
+
+    test.case("{elapsed} is the state's elapsed time, in the one place it is formatted")
+    test.assert(progtmpl.render_token(ProgElapsed, st, style, 5.0) ==
+                progtmpl.format_seconds(progstate.elapsed(st, 5.0)))
+
+    test.case("{rate} is the same bargain, through the published formatter")
+    test.assert(progtmpl.render_token(ProgRate, st, style, 5.0) ==
+                progtmpl.format_rate(progstate.rate(st, 5.0), st.unit))
+
+    test.case("{pad:N} is N spaces, and nothing at all for a width below one")
+    test.assert(progtmpl.render_token(ProgPad(3), st, style, 1.0) == "   ")
+    test.assert(progtmpl.render_token(ProgPad(0), st, style, 1.0) == "")
+
+    test.case("the bar alone renders as nothing: it is the flexible field")
+    test.assert(progtmpl.render_token(ProgBar, st, style, 1.0) == "")
+
+    test.case("and a width suffix on a field that is not a pad is accepted and ignored")
+    test.assert(list.len(parsed("{pos:5}").tokens) == 1)
+
+    test.case("{pad} parses to the field, and the width suffix is what it reads")
+    let three = parsed("{pad:3}")
+    let pad3 = three.tokens[0]
+    test.assert(progtmpl.render_token(pad3, st, style, 1.0) == "   ")
+    let bare = parsed("{pad}")
+    let pad0 = bare.tokens[0]
+    test.assert(progtmpl.render_token(pad0, st, style, 1.0) == "")
+
+@test
+fn test_a_percentage_has_no_answer_for_a_spinner_and_never_rounds_up() [io]
+    let style = progstyle.style()
+
+    test.case("a spinner has no length to take a percentage of")
+    test.assert(progtmpl.render_token(ProgPercent, progstate.start_spinner(0.0),
+                                      style, 1.0) == "?")
+
+    test.case("a run one item short of the end is 99 and not 100")
+    let almost = progstate.set_position(progstate.start(1000, 0.0), 999, 1.0)
+    test.assert(progtmpl.render_token(ProgPercent, almost, style, 1.0) == "99")
+
+    test.case("and a quarter is 25")
+    let quarter = progstate.set_position(progstate.start(1000, 0.0), 250, 1.0)
+    test.assert(progtmpl.render_token(ProgPercent, quarter, style, 1.0) == "25")
+
+@test
+fn test_the_spinner_column_shows_the_phase() [io]
+    let style = progstyle.style()
+    let running = progstate.start(1000, 0.0)
+
+    test.case("running: the frame the instant names")
+    test.assert(progtmpl.render_token(ProgSpinnerToken, running, style, 1.5) ==
+                progstyle.spinner_frame(style, 1.5))
+
+    test.case("finished: a tick, so a completed line keeps its shape")
+    test.assert(progtmpl.render_token(ProgSpinnerToken, progstate.finish(running, 2.0),
+                                      style, 2.0) == "✔")
+
+    test.case("abandoned: a cross, which is not the same line")
+    test.assert(progtmpl.render_token(ProgSpinnerToken, progstate.abandon(running, 2.0),
+                                      style, 2.0) == "✖")
+
+@test
+fn test_a_count_is_written_in_the_state_s_unit() [io]
+    let style = progstyle.style()
+    let st = progstate.set_position(progstate.start(1000, 0.0), 250, 1.0)
+
+    test.case("bytes, through the binary prefixes")
+    let bytes_state = progstate.with_unit(st, ProgBytes)
+    test.assert(progtmpl.render_token(ProgPos, bytes_state, style, 1.0) == "250 B")
+
+    test.case("a named unit, with the word for the count")
+    let rows = progstate.with_unit(st, ProgNamed("row", "rows"))
+    test.assert(progtmpl.render_token(ProgPos, rows, style, 1.0) == "250 rows")
+
+    test.case("one of something is the singular")
+    test.assert(progtmpl.format_count(1, ProgNamed("row", "rows")) == "1 row")
+
+    test.case("and the grouped form separates thousands, which the template fields do not")
+    test.assert(progtmpl.format_count(1024, ProgNamed("row", "rows")) == "1,024 rows")
+
+    test.case("a rate is the count per second in the same words")
+    test.assert(progtmpl.format_rate(1000.0, ProgItems) ==
+                progtmpl.format_count(1000, ProgItems) + "/s")
+    test.assert(progtmpl.format_rate(2.0, ProgNamed("row", "rows")) == "2 rows/s")
+
+    test.case("and no rate at all is `--`, because `0/s` reads as a stall")
+    test.assert(progtmpl.format_rate(0.0, ProgItems) == "--")
+
+@test
+fn test_a_refused_template_says_which_field_and_where() [io]
+    test.case("a field name nothing knows")
+    test.assert(str.index(refusal_of("{nonesuch}"), "no field named `nonesuch`") != None)
+
+    test.case("a misspelling of a field that exists is answered with the suggestion")
+    test.assert(str.index(refusal_of("{percenta}"), "did you mean `percent`?") != None)
+
+    test.case("and a name with no shared prefix gets no suggestion")
+    test.assert(str.index(refusal_of("{zzz}"), "did you mean") == None)
+
+    test.case("a brace that is never closed")
+    test.assert(str.index(refusal_of("{pos"), "has no `}`") != None)
+
+    test.case("two bars, which is one bar too many")
+    test.assert(str.index(refusal_of("{bar} {bar}"), "both want the leftover width") != None)
+
+    test.case("a message after the bar, which would take width the bar needs")
+    test.assert(str.index(refusal_of("{bar} {msg}"), "both want the leftover width") != None)
+
+    test.case("and two messages with no bar at all")
+    test.assert(str.index(refusal_of("{msg} {msg}"), "both want the leftover width") != None)
+
+    test.case("a width suffix that is not a number is the same refusal as an unknown name")
+    test.assert(str.index(refusal_of("{pos:wide}"), "no field named `pos:wide`") != None)
+
+    test.case("and an empty width suffix is not a number either")
+    test.assert(str.index(refusal_of("{pos:}"), "no field named `pos:`") != None)
+
+@test
+fn test_a_flexible_message_is_padded_or_cut_to_the_field() [io]
+    // `{msg} {pos}/{len}` has no bar, so the message is what takes the
+    // leftover width — the other half of the default template's split,
+    // which the oracle suites only ever see as a fixed field.
+    let style = progstyle.style()
+    let rule = progtmpl.width_rule()
+    let t = parsed("{msg} {pos}/{len}")
+    let start = progstate.start(1000, 0.0)
+    let downloading = progstate.with_message(start, "downloading")
+
+    test.case("a short message is padded out to the field: 33 cells, then ` 0/1000`")
+    let line = progtmpl.render(t, downloading, style, 40, rule, 1.0)
+    test.assert(cells_of(line) == 40)
+    test.assert(line == "downloading" + str.repeat(" ", 22) + " 0/1000")
+
+    test.case("a message exactly the field wide is left alone")
+    let exact = str.repeat("e", 33)
+    test.assert(progtmpl.render(t, progstate.with_message(start, exact), style, 40,
+                                rule, 1.0) == exact + " 0/1000")
+
+    test.case("a wider one is cut to the field, never wrapped")
+    let wide = progstate.with_message(start, str.repeat("l", 40))
+    let cut = progtmpl.render(t, wide, style, 40, rule, 1.0)
+    test.assert(cells_of(cut) == 40)
+    test.assert(not has_newline(cut))
+
+    test.case("and at a width that leaves the message nothing, it is empty")
+    test.assert(progtmpl.render(t, downloading, style, 7, rule, 1.0) == " 0/1000")
+
+@test
+fn test_a_template_with_nothing_flexible_is_only_as_wide_as_its_fields() [io]
+    let st = progstate.set_position(progstate.start(1000, 0.0), 250, 1.0)
+    let style = progstyle.style()
+    let rule = progtmpl.width_rule()
+    let t = parsed("{pos_of_len} ({percent}%)")
+
+    test.case("fourteen cells of fields, in a terminal of forty")
+    let line = progtmpl.render(t, st, style, 40, rule, 1.0)
+    test.assert(cells_of(line) == 14)
+    test.assert(cells_of(line) < 40)
+
+    test.case("the layout measurement still answers what is left, for a field to take")
+    test.assert(progtmpl.flexible_width(t, st, style, 40, rule, 1.0) == 26)
+
+// ── the state's own guards ─────────────────────────────────────────────
+
+@test
+fn test_a_state_with_no_samples_at_all() [io]
+    // The oracle suites build every state through `start`, which records
+    // one sample, so "no samples" is a state only a hand-built value
+    // reaches.  The literal is unqualified: a module-qualified struct
+    // literal is a parse error.
+    let style = progstyle.style()
+    let empty = ProgState {
+        position: 0, length: 1000, started_at: 0.0, updated_at: 0.0,
+        phase: ProgRunning, unit: ProgItems, smoothing: progstate.smoothing(),
+        samples: [], message: "" }
+
+    test.case("there is no last sample to answer")
+    test.assert(progstate.last_sample(empty) == None)
+
+    test.case("and no rate: a rate from no samples is a division by zero dressed up")
+    test.assert(progstate.rate(empty, 1.0) == 0.0)
+
+    test.case("the rest of the state reads as any other bar's")
+    test.assert(progstate.is_running(empty))
+    test.assert(progstate.fraction(empty) == 0.0)
+    test.assert(progtmpl.render_token(ProgPos, empty, style, 1.0) == "0")
+
+@test
+fn test_a_rate_needs_two_samples_and_an_estimate_needs_a_rate() [io]
+    let moving = progstate.advance(progstate.start(1000, 0.0), 100, 1.0)
+
+    test.case("one sample is no rate at all")
+    test.assert(progstate.rate(progstate.start(1000, 0.0), 1.0) == 0.0)
+
+    test.case("asked later than the newest sample, the instant itself becomes one")
+    // A hundred items in the first second and then a stall: the newest
+    // interval is zero, so the smoothed rate falls below the mean of the
+    // whole run without the mean moving.
+    test.assert(progstate.rate(moving, 2.0) > 0.0)
+    test.assert(progstate.rate(moving, 2.0) < progstate.mean_rate(moving, 2.0))
+    test.assert(progstate.mean_rate(moving, 2.0) == 50.0)
+
+    test.case("a window of zero is the average over the whole run")
+    let uniform = progstate.with_smoothing(moving, progstate.uniform_smoothing())
+    test.assert(progstate.rate(uniform, 2.0) == progstate.mean_rate(uniform, 2.0))
+
+    test.case("a bar that moved in no time has no rate, and no whole-run average either")
+    let frozen = progstate.set_position(progstate.start(1000, 0.0), 10, 0.0)
+    test.assert(progstate.rate(frozen, 0.0) == 0.0)
+    test.assert(progstate.mean_rate(frozen, 0.0) == 0.0)
+
+    test.case("so there is no estimate yet, in either form — the rate is what there is to divide by")
+    test.assert(progstate.eta(frozen, 0.0) == None)
+    test.assert(progstate.eta_at(frozen, 0.0) == None)
+
+    test.case("and a run that has been going has one — 900 left at 100 a second is nine seconds")
+    match progstate.eta(moving, 1.0)
+        Some(secs) => test.assert(secs == 9.0)
+        None       => test.assert(false)
+
+    test.case("which the instant form adds to the instant it was asked at")
+    match progstate.eta_at(moving, 1.0)
+        Some(at) => test.assert(at == 10.0)
+        None     => test.assert(false)
+
+    test.case("no time can pass before the start, so an elapsed time below zero is zero")
+    let early = progstate.start(1000, 5.0)
+    test.assert(progstate.elapsed(early, 1.0) == 0.0)
+
+    test.case("and its duration form is a zero duration rather than a negative one")
+    let d = progstate.elapsed_duration(early, 1.0)
+    test.assert(htdur.as_secs(d) == 0)
+
+@test
+fn test_a_window_keeps_only_the_last_samples() [io]
+    var st = progstate.start(1000, 0.0)
+    var i = 1
+    while i <= 24
+        st = progstate.advance(st, 10, i as Float * 0.5)
+        i = i + 1
+
+    test.case("twenty-four advances leave a window of sixteen samples")
+    test.assert(list.len(st.samples) == 16)
+
+    test.case("and the position is still the whole run's")
+    test.assert(st.position == 240)
+
+@test
+fn test_a_decay_outside_the_unit_range_is_clamped() [io]
+    // `alpha` is documented as the weight of the newest sample, between
+    // 0.0 and 1.0.  Anything outside is clamped rather than trusted,
+    // because a caller working it out from a duration can land outside.
+    let st = progstate.advance(progstate.advance(progstate.start(1000, 0.0), 100, 1.0), 0, 2.0)
+
+    test.case("at or above one, only the newest interval counts — and it was a stall")
+    let newest = progstate.with_smoothing(st, ProgSmoothing { window: 4, alpha: 2.0 })
+    test.assert(progstate.rate(newest, 2.0) == 0.0)
+
+    test.case("at or below zero, every interval counts equally")
+    let all = progstate.with_smoothing(st, ProgSmoothing { window: 4, alpha: 0.0 - 1.0 })
+    test.assert(progstate.rate(all, 2.0) == 50.0)
+
+@test
+fn test_a_run_with_nothing_to_do_is_finished_before_it_starts() [io]
+    let nothing = progstate.start(0, 0.0)
+
+    test.case("zero is a known length, unlike the spinner's")
+    test.assert(progstate.has_length(nothing))
+    test.assert(not progstate.has_length(progstate.start_spinner(0.0)))
+
+    test.case("and the fraction of nothing is all of it, not a division by zero")
+    test.assert(progstate.fraction(nothing) == 1.0)
+
+    test.case("a spinner finishes where it stands, since it has no length to move to")
+    let spun = progstate.finish(progstate.start_spinner(0.0), 1.0)
+    test.assert(spun.position == 0)
+    test.assert(spun.phase == ProgFinished)
+
+// ── the styles ─────────────────────────────────────────────────────────
+
+@test
+fn test_a_bar_narrower_than_its_own_ends_keeps_the_ends() [io]
+    let ended = progstyle.with_ends(progstyle.style(), "[", "]")
+
+    test.case("two columns and two ends: the ends and nothing between them")
+    test.assert(progstyle.bar(ended, 2, 0.5) == "[]")
+
+    test.case("one column is the opening end alone, cut and not overrun")
+    test.assert(progstyle.bar(ended, 1, 0.5) == "[")
+
+    test.case("and no columns is nothing at all")
+    test.assert(progstyle.bar(ended, 0, 0.5) == "")
+
+    test.case("a wider bar still fills between the ends, to the column")
+    test.assert(cells_of(progstyle.bar(ended, 20, 0.5)) == 20)
+
+@test
+fn test_a_style_that_is_not_all_ascii_says_so() [io]
+    let plain = progstyle.ascii()
+
+    test.case("the ASCII style is")
+    test.assert(progstyle.is_ascii(plain))
+
+    test.case("the default one is not: its bar is a block")
+    test.assert(not progstyle.is_ascii(progstyle.style()))
+
+    test.case("a non-ASCII end is enough to refuse it")
+    test.assert(not progstyle.is_ascii(progstyle.with_ends(plain, "«", "»")))
+
+    test.case("so is a partial block, which no ASCII terminal can draw")
+    test.assert(not progstyle.is_ascii(progstyle.with_partials(plain, ["▏"])))
+
+    test.case("and so is a single non-ASCII spinner frame")
+    test.assert(not progstyle.is_ascii(progstyle.with_spinner(plain, ["/", "⠋"], 0.1)))
+
+    test.case("which is what decides the finished and abandoned frames")
+    test.assert(progstyle.finished_frame(plain) == "+")
+    test.assert(progstyle.abandoned_frame(plain) == "x")
+    test.assert(progstyle.finished_frame(progstyle.style()) == "✔")
+    test.assert(progstyle.abandoned_frame(progstyle.style()) == "✖")
+
+@test
+fn test_a_bar_with_no_columns_has_no_positions() [io]
+    test.case("zero columns, zero positions")
+    test.assert(progstyle.filled_parts(progstyle.style(), 0) == 0)
+
+    test.case("and the partial blocks are the point: eight positions to a cell")
+    test.assert(progstyle.filled_parts(progstyle.style(), 20) == 160)
+    test.assert(progstyle.filled_parts(progstyle.ascii(), 20) == 20)
+
+@test
+fn test_the_spinner_frame_is_a_function_of_the_instant() [io]
+    let s = progstyle.style()
+
+    test.case("a style with no frames spins nothing")
+    test.assert(progstyle.spinner_frame(progstyle.with_spinner(s, [], 0.1), 1.0) == "")
+
+    test.case("the frame is the instant, so the first is at zero and the last before the wrap")
+    test.assert(progstyle.spinner_frame(s, 0.0) == s.spinner[0])
+    test.assert(progstyle.spinner_frame(s, 0.95) == s.spinner[9])
+
+    test.case("and an instant before the start wraps backwards to the same frame")
+    test.assert(progstyle.spinner_frame(s, 0.0 - 0.05) == s.spinner[9])
+
+    test.case("a period below zero is one second a frame, not a division by zero")
+    let slow = progstyle.with_spinner(s, ["/"], 0.0)
+    test.assert(progstyle.spinner_frame(slow, 0.5) == "/")
+    test.assert(progstyle.spinner_frame(slow, 2.5) == "/")
+
+// ── the drawing modes ──────────────────────────────────────────────────
+
+@test
+fn test_a_redraw_rate_that_cannot_be_hit_falls_back_to_the_default() [io]
+    test.case("zero frames a second is not a policy, so the default is answered instead")
+    test.assert(progdraw.tick_at(0.0).min_interval == progdraw.tick().min_interval)
+    test.assert(progdraw.tick_at(0.0).min_fraction == progdraw.tick().min_fraction)
+
+    test.case("and a rate that can be hit is the interval between frames")
+    test.assert(progdraw.tick_at(4.0).min_interval == 0.25)
+
+@test
+fn test_a_milestone_step_that_cannot_be_counted_writes_every_line() [io]
+    let from = progstate.start(1000, 0.0)
+    let to = progstate.set_position(from, 200, 1.0)
+
+    test.case("a step of zero means every line, whatever the fraction did")
+    test.assert(progdraw.milestone_due(progdraw.with_milestone(progdraw.plain(80), 0.0),
+                                       from, to))
+
+    test.case("so does a fraction that went backwards, which is a bar restarted")
+    let back = progstate.set_position(from, 100, 1.0)
+    let forward = progstate.set_position(from, 500, 1.0)
+    test.assert(progdraw.milestone_due(progdraw.plain(80), forward, back))
+
+    test.case("a step of a tenth is due when the fraction crosses one")
+    test.assert(progdraw.milestone_due(progdraw.plain(80), from, to))
+
+    test.case("and not before: half a milestone is not a line")
+    let half = progstate.set_position(from, 50, 1.0)
+    test.assert(not progdraw.milestone_due(progdraw.plain(80), from, half))
+
+@test
+fn test_a_writer_that_refuses_is_reported_and_not_swallowed() [io]
+    let a = progstate.start(1000, 0.0)
+    let b = progstate.set_position(a, 500, 1.0)
+    let tmpl = progtmpl.default_template()
+
+    test.case("a draw that is due and whose writer accepts answers that it drew")
+    let drew_into = Buffer.new()
+    match progdraw.draw_if_due(drew_into, progdraw.term(), progdraw.tick(),
+                               tmpl, a, b, 1.0)
+        Ok(drew) => test.assert(drew)
+        Err(_)   => test.assert(false)
+    test.assert(drew_into.len() > 0)
+
+    test.case("a draw that is due and whose writer refuses answers the refusal")
+    match progdraw.draw_if_due(a_closed_writer(), progdraw.term(), progdraw.tick(),
+                               tmpl, a, b, 1.0)
+        Err(e) => test.assert(str.len(e.message()) > 0)
+        Ok(_)  => test.assert(false)
+
+    test.case("a silent mode never reaches the writer at all")
+    match progdraw.draw_if_due(Buffer.new(), progdraw.silent(), progdraw.tick(),
+                               tmpl, a, b, 1.0)
+        Ok(drew) => test.assert(not drew)
+        Err(_)   => test.assert(false)
+
+    test.case("a plain draw whose milestone came due reports the refusal too")
+    match progdraw.draw_if_due(a_closed_writer(), progdraw.plain(80), progdraw.tick(),
+                               tmpl, a, b, 1.0)
+        Err(e) => test.assert(str.len(e.message()) > 0)
+        Ok(_)  => test.assert(false)
+
+    test.case("a silent draw answers the absence of bytes rather than an error")
+    match progdraw.draw_to(Buffer.new(), progdraw.silent(), tmpl, a, 1.0)
+        None    => test.assert(true)
+        Some(_) => test.assert(false)
+
+    test.case("and so do a silent finish and a silent clear")
+    match progdraw.finish_to(Buffer.new(), progdraw.silent(), tmpl, a, 1.0)
+        None    => test.assert(true)
+        Some(_) => test.assert(false)
+
+    match progdraw.clear_to(Buffer.new(), progdraw.silent())
+        None    => test.assert(true)
+        Some(_) => test.assert(false)
+
+// ── the multi display ──────────────────────────────────────────────────
+
+@test
+fn test_a_plain_display_writes_the_lines_whose_milestone_came_due() [io]
+    let a = progstate.start(1000, 0.0)
+    let b = progstate.set_position(a, 500, 1.0)
+    let one = progmulti.of([a])
+    let two = progmulti.update(one, 0, b)
+    let plain = progdraw.plain(40)
+
+    test.case("a crossed milestone writes the line and counts the display's height")
+    let buf = Buffer.new()
+    match progmulti.draw_all_if_due(buf, one, two, plain, progdraw.tick(), 1.0)
+        Ok(next) => test.assert(next.drawn == 1)
+        Err(_)   => test.assert(false)
+    test.assert(buf.len() > 0)
+
+    test.case("and between milestones it writes nothing at all")
+    let quiet = Buffer.new()
+    match progmulti.draw_all_if_due(quiet, two, two, plain, progdraw.tick(), 1.0)
+        Ok(next) => test.assert(progmulti.line_count(next) == 1)
+        Err(_)   => test.assert(false)
+    test.assert(quiet.len() == 0)
+
+    test.case("a plain finish writes every line, with no cursor moves to undo them")
+    let done = Buffer.new()
+    match progmulti.finish_all_to(done, two, plain, 1.0)
+        None    => test.assert(true)
+        Some(_) => test.assert(false)
+    test.assert(done.len() > 0)
+
+@test
+fn test_a_silent_display_writes_nothing_and_keeps_the_height_it_had() [io]
+    let a = progstate.start(1000, 0.0)
+    let b = progstate.set_position(a, 500, 1.0)
+    let one = progmulti.of([a])
+    let two = progmulti.update(one, 0, b)
+    let silent = progdraw.silent()
+
+    test.case("the frame is empty in silent mode")
+    test.assert(list.len(progmulti.frame_all_into([], two, silent, 1.0)) == 0)
+
+    test.case("so a draw answers the display it was given, drawn count and all")
+    match progmulti.draw_all_to(Buffer.new(), two, silent, 1.0)
+        Ok(next) => test.assert(next.drawn == two.drawn)
+        Err(_)   => test.assert(false)
+
+    test.case("and the throttled draw never even asks the policy")
+    match progmulti.draw_all_if_due(Buffer.new(), one, two, silent, progdraw.tick(), 1.0)
+        Ok(next) => test.assert(next.drawn == one.drawn)
+        Err(_)   => test.assert(false)
+
+    test.case("a silent finish writes nothing either")
+    match progmulti.finish_all_to(Buffer.new(), two, silent, 1.0)
+        None    => test.assert(true)
+        Some(_) => test.assert(false)
+
+@test
+fn test_a_bar_added_since_the_last_frame_does_not_by_itself_force_one() [io]
+    // A line the previous display did not have is compared with itself,
+    // which is what says "nothing moved on that line"; a display nothing
+    // moved on is left exactly as it was.
+    let a = progstate.start(1000, 0.0)
+    let b = progstate.set_position(a, 500, 1.0)
+    let one = progmulti.of([a])
+    let two = progmulti.add(one, b)
+    let buf = Buffer.new()
+
+    match progmulti.draw_all_if_due(buf, one, two, progdraw.term(), progdraw.tick(), 0.0)
+        Ok(next) => test.assert(progmulti.line_count(next) == 1)
+        Err(_)   => test.assert(false)
+    test.assert(buf.len() == 0)
+
+@test
+fn test_a_display_with_nothing_in_it_writes_nothing() [io]
+    let none = progmulti.multi()
+
+    test.case("no lines, no height, no bytes")
+    test.assert(progmulti.height(none) == 0)
+    test.assert(list.len(progmulti.frame_all_into([], none, progdraw.term(), 1.0)) == 0)
+    test.assert(list.len(progmulti.frame_all_into([], none, progdraw.plain(40), 1.0)) == 0)
+
+    test.case("a draw leaves it as it was")
+    match progmulti.draw_all_to(Buffer.new(), none, progdraw.term(), 1.0)
+        Ok(next) => test.assert(next.drawn == 0)
+        Err(_)   => test.assert(false)
+
+    test.case("so does a finish")
+    match progmulti.finish_all_to(Buffer.new(), none, progdraw.term(), 1.0)
+        None    => test.assert(true)
+        Some(_) => test.assert(false)
+
+    test.case("and a clear, in a terminal and out of one")
+    match progmulti.clear_all_to(Buffer.new(), none, progdraw.term())
+        None    => test.assert(true)
+        Some(_) => test.assert(false)
+    match progmulti.clear_all_to(Buffer.new(), none, progdraw.plain(40))
+        None    => test.assert(true)
+        Some(_) => test.assert(false)
+
+@test
+fn test_a_multi_writer_that_refuses_is_reported() [io]
+    let a = progstate.start(1000, 0.0)
+    let b = progstate.set_position(a, 500, 1.0)
+    let one = progmulti.of([a])
+    let two = progmulti.update(one, 0, b)
+
+    test.case("in plain mode the milestone line is what fails")
+    match progmulti.draw_all_if_due(a_closed_writer(), one, two, progdraw.plain(40),
+                                   progdraw.tick(), 1.0)
+        Err(e) => test.assert(str.len(e.message()) > 0)
+        Ok(_)  => test.assert(false)
+
+    test.case("and in a terminal the whole frame is")
+    match progmulti.draw_all_if_due(a_closed_writer(), one, two, progdraw.term(),
+                                   progdraw.tick(), 1.0)
+        Err(e) => test.assert(str.len(e.message()) > 0)
+        Ok(_)  => test.assert(false)

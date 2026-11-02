@@ -1,9 +1,6 @@
 // progmulti_tests.nv — the cursor arithmetic, asserted without a
 // terminal.
 //
-// RED ON PURPOSE: every body under `src/` is a `todo()`, so every
-// assertion here reaches `not implemented: progress-nv.<module>.<fn>`.
-//
 // EVERY BUG IN EVERY MULTI-PROGRESS IMPLEMENTATION IS ONE NUMBER: how
 // far up the cursor goes before it redraws.  Because the height is a
 // value on `ProgMulti` and the movement is `[]`, "three bars were four
@@ -114,7 +111,7 @@ fn test_all_done_is_the_loop_condition() [io]
     let finished = progmulti.of([progstate.finish(progstate.start(100, 0.0), 1.0)])
 
     test.case("bars still running")
-    test.assert(progmulti.all_done(running) == false)
+    test.assert(not progmulti.all_done(running))
 
     test.case("and one that is not")
     test.assert(progmulti.all_done(finished))

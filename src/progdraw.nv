@@ -1,8 +1,6 @@
 // progdraw.nv — the writer, the clock, and the two things a library
 // must not decide.
 //
-// Every body here is a `todo()`; the signatures are the design.
-//
 // A LIBRARY DOES NOT PRINT.  Every function here that emits bytes takes
 // the writer: `fn draw_to<W: Write[e]>(w: W, …) -> ?IoError [e]`.  The
 // bound binds the trait's effect parameter and the clause uses it, so
@@ -38,10 +36,57 @@
 // thousand times a second is redrawn twenty times, and which ten
 // thousand is arithmetic a test can pin.
 
+use std.bytes
+use std.list
+use std.time
 use widths
+use seqwrite
 use progstate
 use progstyle
 use progtmpl
+
+// ── the private frame arithmetic ───────────────────────────────────────
+
+// Carriage return, 0x0D: the cursor to column zero of this line.
+fn cr() -> Int
+    13
+
+// Line feed, 0x0A.
+fn lf() -> Int
+    10
+
+// The fraction's milestone index: how many whole `step`s of progress
+// have been crossed.
+//
+// Truncating division, so the answer changes exactly when the fraction
+// reaches a multiple of the step.  A `step` of zero or less is
+// `step_or_all`, which is the caller's guard rather than this one's.
+fn milestone_index(fraction: Float, step: Float) -> Int
+    (fraction / step) as Int
+
+// The frames both writers share: an in-place one for a terminal, a line
+// with a newline for anything else, and nothing at all in `ProgSilent`.
+//
+// The TTY frame ends with an erase to the end of the line rather than
+// begins with one: the new line is written over the old, and whatever
+// the old one had past the new one's end is then gone.  Erasing first
+// and writing second leaves a flicker on a slow terminal, and a frame
+// that is shorter than the last one is a `{pos}/{len}` that lost a
+// digit.
+fn frame_of(out: [u8], t: ProgTerm, tmpl: progtmpl.ProgTemplate, st: progstate.ProgState,
+            at: Float) -> [u8]
+    if t.mode == ProgSilent
+        return out[:]
+    var next = out[:]
+    if t.mode == ProgTty
+        list.push(next, cr())
+    next = progtmpl.render_into(next, tmpl, st, t.style, t.columns,
+                                t.width_rule, at)
+    if t.mode == ProgTty
+        next = seqwrite.erase_line(var next, AnsiEraseToEnd)
+    else
+        list.push(next, lf())
+    next
 
 // Where the bytes are going, as far as the drawing is concerned.
 pub enum ProgMode
@@ -96,7 +141,8 @@ pub struct ProgTick
 //     println("${progdraw.term().columns}")
 // ```
 pub fn term() -> ProgTerm []
-    todo("progress-nv.progdraw.term")
+    ProgTerm { mode: ProgTty, columns: 80, style: progstyle.style(),
+               width_rule: progtmpl.width_rule(), milestone: 0.1 }
 
 // A terminal of a given width, in TTY mode.
 //
@@ -107,7 +153,9 @@ pub fn term() -> ProgTerm []
 //     println("${progdraw.term_of(120).columns}")
 // ```
 pub fn term_of(columns: Int) -> ProgTerm []
-    todo("progress-nv.progdraw.term_of")
+    let t = term()
+    ProgTerm { mode: t.mode, columns: columns, style: t.style,
+               width_rule: t.width_rule, milestone: t.milestone }
 
 // A plain writer: no escape sequences, one line per milestone.
 //
@@ -121,7 +169,9 @@ pub fn term_of(columns: Int) -> ProgTerm []
 //     println("${progdraw.plain(100).milestone}")
 // ```
 pub fn plain(columns: Int) -> ProgTerm []
-    todo("progress-nv.progdraw.plain")
+    let t = term()
+    ProgTerm { mode: ProgPlain, columns: columns, style: t.style,
+               width_rule: t.width_rule, milestone: t.milestone }
 
 // A silent writer: nothing is drawn at all.
 //
@@ -132,7 +182,9 @@ pub fn plain(columns: Int) -> ProgTerm []
 //     println("${progdraw.silent().columns}")
 // ```
 pub fn silent() -> ProgTerm []
-    todo("progress-nv.progdraw.silent")
+    let t = term()
+    ProgTerm { mode: ProgSilent, columns: t.columns, style: t.style,
+               width_rule: t.width_rule, milestone: t.milestone }
 
 // The terminal with a different style.
 //
@@ -144,7 +196,8 @@ pub fn silent() -> ProgTerm []
 //     println(progdraw.with_style(progdraw.term(), progstyle.ascii()).style.filled)
 // ```
 pub fn with_style(t: ProgTerm, s: progstyle.ProgStyle) -> ProgTerm []
-    todo("progress-nv.progdraw.with_style")
+    ProgTerm { mode: t.mode, columns: t.columns, style: s,
+               width_rule: t.width_rule, milestone: t.milestone }
 
 // The terminal with a different width rule.
 //
@@ -157,7 +210,8 @@ pub fn with_style(t: ProgTerm, s: progstyle.ProgStyle) -> ProgTerm []
 //     println("${t.columns}")
 // ```
 pub fn with_width_rule(t: ProgTerm, w: widths.WrapWidth) -> ProgTerm []
-    todo("progress-nv.progdraw.with_width_rule")
+    ProgTerm { mode: t.mode, columns: t.columns, style: t.style,
+               width_rule: w, milestone: t.milestone }
 
 // The terminal with a different milestone step.
 //
@@ -168,7 +222,8 @@ pub fn with_width_rule(t: ProgTerm, w: widths.WrapWidth) -> ProgTerm []
 //     println("${progdraw.with_milestone(progdraw.plain(100), 0.25).milestone}")
 // ```
 pub fn with_milestone(t: ProgTerm, fraction: Float) -> ProgTerm []
-    todo("progress-nv.progdraw.with_milestone")
+    ProgTerm { mode: t.mode, columns: t.columns, style: t.style,
+               width_rule: t.width_rule, milestone: fraction }
 
 // The default redraw policy: twenty a second, or a one-per-cent move,
 // and always on a phase change.
@@ -180,7 +235,8 @@ pub fn with_milestone(t: ProgTerm, fraction: Float) -> ProgTerm []
 //     println("${progdraw.tick().min_interval}")
 // ```
 pub fn tick() -> ProgTick []
-    todo("progress-nv.progdraw.tick")
+    ProgTick { min_interval: 0.05, min_fraction: 0.01,
+               always_on_phase_change: true }
 
 // A redraw policy at a given rate, in frames per second.
 //
@@ -191,7 +247,10 @@ pub fn tick() -> ProgTick []
 //     println("${progdraw.tick_at(4.0).min_interval}")
 // ```
 pub fn tick_at(per_second: Float) -> ProgTick []
-    todo("progress-nv.progdraw.tick_at")
+    if per_second <= 0.0
+        return tick()
+    ProgTick { min_interval: 1.0 / per_second, min_fraction: 0.01,
+               always_on_phase_change: true }
 
 // Whether a redraw is worth doing now.
 //
@@ -211,7 +270,14 @@ pub fn tick_at(per_second: Float) -> ProgTick []
 // ```
 pub fn should_redraw(policy: ProgTick, previous: progstate.ProgState, current: progstate.ProgState,
                      at: Float) -> Bool []
-    todo("progress-nv.progdraw.should_redraw")
+    if policy.always_on_phase_change and previous.phase != current.phase
+        return true
+    if at - previous.updated_at >= policy.min_interval
+        return true
+    let moved = progstate.fraction(current) - progstate.fraction(previous)
+    if moved >= policy.min_fraction or moved <= 0.0 - policy.min_fraction
+        return true
+    false
 
 // Whether a plain-mode line is due.
 //
@@ -231,7 +297,13 @@ pub fn should_redraw(policy: ProgTick, previous: progstate.ProgState, current: p
 // ```
 pub fn milestone_due(t: ProgTerm, previous: progstate.ProgState,
                      current: progstate.ProgState) -> Bool []
-    todo("progress-nv.progdraw.milestone_due")
+    if t.milestone <= 0.0
+        return true
+    let before = progstate.fraction(previous)
+    let now = progstate.fraction(current)
+    if now < before
+        return true
+    milestone_index(now, t.milestone) > milestone_index(before, t.milestone)
 
 // The bytes one frame writes, into a caller's buffer.
 //
@@ -255,7 +327,7 @@ pub fn milestone_due(t: ProgTerm, previous: progstate.ProgState,
 // ```
 pub fn frame_into(out: [u8], t: ProgTerm, tmpl: progtmpl.ProgTemplate, st: progstate.ProgState,
                   at: Float) -> [u8] []
-    todo("progress-nv.progdraw.frame_into")
+    frame_of(out, t, tmpl, st, at)
 
 // Draw one frame to a writer.
 //
@@ -277,7 +349,10 @@ pub fn frame_into(out: [u8], t: ProgTerm, tmpl: progtmpl.ProgTemplate, st: progs
 // ```
 pub fn draw_to<W: Write[e]>(w: W, t: ProgTerm, tmpl: progtmpl.ProgTemplate, st: progstate.ProgState,
                             at: Float) -> ?IoError [e]
-    todo("progress-nv.progdraw.draw_to")
+    let frame = frame_of([], t, tmpl, st, at)
+    if list.len(frame) == 0
+        return None
+    w.write_all(bytes.from_byte_list(frame))
 
 // Draw a frame only if the policy says one is due, and answer whether
 // it drew.
@@ -301,7 +376,16 @@ pub fn draw_to<W: Write[e]>(w: W, t: ProgTerm, tmpl: progtmpl.ProgTemplate, st: 
 pub fn draw_if_due<W: Write[e]>(w: W, t: ProgTerm, policy: ProgTick, tmpl: progtmpl.ProgTemplate,
                                 previous: progstate.ProgState, current: progstate.ProgState,
                                 at: Float) -> Result<Bool, IoError> [e]
-    todo("progress-nv.progdraw.draw_if_due")
+    if t.mode == ProgSilent
+        return Ok(false)
+    var due = should_redraw(policy, previous, current, at)
+    if t.mode == ProgPlain
+        due = milestone_due(t, previous, current)
+    if not due
+        return Ok(false)
+    match draw_to(w, t, tmpl, current, at)
+        Some(e) => Err(e)
+        None    => Ok(true)
 
 // Write the final line and a newline, so whatever comes next starts
 // clean.
@@ -325,7 +409,11 @@ pub fn draw_if_due<W: Write[e]>(w: W, t: ProgTerm, policy: ProgTick, tmpl: progt
 // ```
 pub fn finish_to<W: Write[e]>(w: W, t: ProgTerm, tmpl: progtmpl.ProgTemplate,
                               st: progstate.ProgState, at: Float) -> ?IoError [e]
-    todo("progress-nv.progdraw.finish_to")
+    if t.mode == ProgSilent
+        return None
+    var frame = frame_of([], t, tmpl, st, at)
+    list.push(frame, lf())
+    w.write_all(bytes.from_byte_list(frame))
 
 // Erase the bar's line and leave the cursor where it started.
 //
@@ -343,7 +431,10 @@ pub fn finish_to<W: Write[e]>(w: W, t: ProgTerm, tmpl: progtmpl.ProgTemplate,
 //         None    => println("cleared")
 // ```
 pub fn clear_to<W: Write[e]>(w: W, t: ProgTerm) -> ?IoError [e]
-    todo("progress-nv.progdraw.clear_to")
+    let frame = clear_into([], t)
+    if list.len(frame) == 0
+        return None
+    w.write_all(bytes.from_byte_list(frame))
 
 // The bytes `clear_to` writes, into a caller's buffer.
 //
@@ -355,7 +446,11 @@ pub fn clear_to<W: Write[e]>(w: W, t: ProgTerm) -> ?IoError [e]
 //     println("${list.len(progdraw.clear_into([], progdraw.term()))}")
 // ```
 pub fn clear_into(out: [u8], t: ProgTerm) -> [u8] []
-    todo("progress-nv.progdraw.clear_into")
+    if t.mode != ProgTty
+        return out[:]
+    var next = out[:]
+    list.push(next, cr())
+    seqwrite.erase_line(var next, AnsiEraseToEnd)
 
 // The clock: seconds, as `std.time` counts them.
 //
@@ -378,4 +473,4 @@ pub fn clear_into(out: [u8], t: ProgTerm) -> [u8] []
 //     println("${at > 0.0}")
 // ```
 pub fn now() -> Float [time]
-    todo("progress-nv.progdraw.now")
+    time.now()

@@ -1,9 +1,6 @@
 // progdraw_tests.nv — the throttle, the modes, and a writer that costs
 // nothing.
 //
-// RED ON PURPOSE: every body under `src/` is a `todo()`, so every
-// assertion here reaches `not implemented: progress-nv.<module>.<fn>`.
-//
 // EVERY DRAW IN THIS FILE GOES INTO A `Buffer`, whose `Write` impl is
 // `[]`.  So the rows below are `[io]` for what `std.test` prints and
 // nothing else — which is the effect-polymorphic bound doing exactly
@@ -30,7 +27,7 @@ fn test_the_throttle_is_arithmetic_over_two_states_and_an_instant() [io]
     let soon = progstate.advance(a, 1, 0.001)
 
     test.case("a millisecond later is too soon")
-    test.assert(progdraw.should_redraw(policy, a, soon, 0.001) == false)
+    test.assert(not progdraw.should_redraw(policy, a, soon, 0.001))
 
     test.case("a second later is not")
     let later = progstate.advance(a, 1, 1.0)
@@ -79,7 +76,7 @@ fn test_a_plain_writer_writes_on_milestones_and_not_on_the_clock() [io]
     test.assert(progdraw.milestone_due(t, a, progstate.set_position(a, 100, 60.0)))
 
     test.case("a hundredth is not")
-    test.assert(progdraw.milestone_due(t, a, progstate.set_position(a, 10, 60.0)) == false)
+    test.assert(not progdraw.milestone_due(t, a, progstate.set_position(a, 10, 60.0)))
 
     test.case("and the step is a value")
     test.assert(progdraw.with_milestone(t, 0.25).milestone == 0.25)
@@ -143,7 +140,7 @@ fn test_draw_if_due_says_whether_it_drew() [io]
                                progtmpl.default_template(), a,
                                progstate.advance(a, 1, 0.001), 0.001)
         Err(e)   => test.assert(str.len(e.message()) > 0)
-        Ok(drew) => test.assert(drew == false)
+        Ok(drew) => test.assert(not drew)
 
 @test
 fn test_finishing_leaves_the_next_line_clean() [io]

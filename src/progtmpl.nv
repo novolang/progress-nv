@@ -1,7 +1,5 @@
 // progtmpl.nv — the line, as a template, rendered into a buffer.
 //
-// Every body here is a `todo()`; the signatures are the design.
-//
 // A TEMPLATE IS PARSED ONCE AND RENDERED MANY TIMES.  `parse` answers a
 // `ProgTemplate` — a list of tokens — and `render_into` walks it.  A bar
 // redrawn ten times a second for a minute renders six hundred times off
@@ -28,7 +26,16 @@
 // message costs no width, and that is ansi-nv's state machine rather
 // than a regular expression.
 
+use std.bytes
+use std.fmt
+use std.list
+use std.math
+use std.str
+use htdur
+use humantime
+use uwidth
 use widths
+use vtparse
 use progstate
 use progstyle
 
@@ -80,6 +87,280 @@ pub enum ProgTmplError
     // Two fields that both want the leftover width.
     ProgTooManyFlexible(first: Str, second: Str)
 
+// ── the private formatting ─────────────────────────────────────────────
+
+// Whether every byte of `text` is a decimal digit, and false for the
+// empty string.
+fn all_digits(text: Str) -> Bool
+    if str.len(text) == 0
+        return false
+    var i = 0
+    while i < str.len(text)
+        let b = str.byte_at_or(text, i, 0)
+        if b < 48 or b > 57
+            return false
+        i = i + 1
+    true
+
+// A byte count with a binary prefix: `1.0 KiB`, `1.4 MiB`, `512 B`.
+//
+// Binary rather than decimal because a transfer measured in decimal
+// megabytes and a file measured in binary ones differ by five per cent
+// and somebody always notices.  The same spelling `format_count` and
+// the rate use, so a bar cannot say `1.0 KiB` in one field and `1,024`
+// in the next.
+fn byte_text(value: Float) -> Str
+    let units = ["B", "KiB", "MiB", "GiB", "TiB", "PiB", "EiB"]
+    var i = 0
+    var v = value
+    while i < 6 and v >= 1024.0
+        v = v / 1024.0
+        i = i + 1
+    if i == 0
+        return str.from_int(math.round(v) as Int) + " B"
+    fmt.float_str(v, 1) + " " + units[i]
+
+// `singular` when `n` is one, `plural` otherwise.
+fn word_for(n: Int, singular: Str, plural: Str) -> Str
+    if n == 1 or n == -1
+        singular
+    else
+        plural
+
+// How many leading bytes `a` and `b` share.
+fn common_prefix_len(a: Str, b: Str) -> Int
+    let n = math.min(str.len(a), str.len(b))
+    var i = 0
+    while i < n and str.byte_at_or(a, i, 0) == str.byte_at_or(b, i, 0)
+        i = i + 1
+    i
+
+// The known field name closest to a misspelling, by shared prefix.
+//
+// A prefix and not an edit distance: the misspellings this catches are
+// `nonesuch`, `percenta` and `mesg`, and a prefix tells them apart with
+// four lines instead of thirty.
+fn nearest_name(name: Str) -> Str
+    let known = field_names()
+    var best = ""
+    var best_len = 1
+    for i in 0..list.len(known)
+        let n = common_prefix_len(name, known[i])
+        if n > best_len
+            best = known[i]
+            best_len = n
+    best
+
+// The sentence an unknown field is refused with, naming the nearest
+// known one when there is one.
+fn unknown_message(at: Int, name: Str) -> Str
+    let near = nearest_name(name)
+    if near == ""
+        return "progtmpl: no field named `${name}` at byte ${at}"
+    "progtmpl: no field named `${name}` at byte ${at}; did you mean `${near}`?"
+
+// Whether a token takes the leftover width when it is the flexible one.
+fn is_bar(tok: ProgToken) -> Bool
+    match tok
+        ProgBar => true
+        _       => false
+
+// Whether a token is the message, which is the other field that can.
+fn is_msg(tok: ProgToken) -> Bool
+    match tok
+        ProgMsg => true
+        _       => false
+
+// The cells this action prints: 0 for anything that prints nothing, and
+// `0 - 1` for a printable that no longer fits, which is the caller's
+// signal to stop.
+fn printed_width(a: vtparse.AnsiAction, w: widths.WrapWidth, room: Int) -> Int
+    match a
+        AnsiPrint(ch) => if widths.char_width(w, ch) > room
+            0 - 1
+        else
+            widths.char_width(w, ch)
+        _             => 0
+
+// The display width of `text` and the byte offset of the longest prefix
+// that fits `budget` cells.
+//
+// One walk, because the two questions are the same walk.  An ANSI escape
+// sequence is consumed by ansi-nv's state machine and prints nothing, so
+// a coloured message measures and truncates by its printed characters —
+// which is the whole reason ansi-nv is a dependency of a bar package.
+// A prefix ends only at a codepoint boundary: a wide character that does
+// not fit is dropped rather than half-written.
+fn scan(text: Str, w: widths.WrapWidth, budget: Int) -> (Int, Int)
+    var p = vtparse.parser_new()
+    var i = 0
+    var cells = 0
+    var cut = 0
+    while i < str.len(text)
+        p = vtparse.feed(p, str.byte_at_or(text, i, 0))
+        i = i + 1
+        let size = printed_width(vtparse.action_of(p), w, budget - cells)
+        if size < 0
+            return (cells, cut)
+        cells = cells + size
+        cut = i
+    (cells, cut)
+
+// How many cells `text` takes, with every escape sequence costing none.
+fn visible(text: Str, w: widths.WrapWidth) -> Int
+    let (cells, _cut) = scan(text, w, str.len(text))
+    cells
+
+// The byte offset of the longest prefix of `text` that fits `budget`
+// cells.
+fn visible_prefix(text: Str, w: widths.WrapWidth, budget: Int) -> Int
+    let (_cells, cut) = scan(text, w, budget)
+    cut
+
+// `text`'s bytes appended to `out`, answered as a new list.
+fn put_bytes(out: [u8], text: Str) -> [u8]
+    var next = out[:]
+    var i = 0
+    while i < str.len(text)
+        list.push(next, str.byte_at_or(text, i, 0) as u8)
+        i = i + 1
+    next
+
+// `text` padded with spaces to exactly `want` cells, or cut to it.
+//
+// The padding is counted in CELLS and added after the text, so a
+// message carrying colour codes pads by what it prints and not by the
+// bytes it spends — the defect a bar that padded by length would have,
+// and it would be short by exactly the number of escape bytes.
+fn fit_to(text: Str, w: widths.WrapWidth, want: Int) -> Str
+    if want <= 0
+        return ""
+    let have = visible(text, w)
+    if have > want
+        return str.slice(text, 0, visible_prefix(text, w, want))
+    if have < want
+        return text + str.repeat(" ", want - have)
+    str.slice(text, 0, str.len(text))
+
+// The message with `over` cells taken off it, for the case where the
+// fixed fields have already spent more than the terminal has.
+fn shrink_msg(message: Str, w: widths.WrapWidth, over: Int) -> Str
+    var room = visible(message, w) - over
+    if room < 0
+        room = 0
+    str.slice(message, 0, visible_prefix(message, w, room))
+
+// `n` spaces, and nothing at all for a count below one.
+fn spaces(n: Int) -> Str
+    if n <= 0
+        return ""
+    str.repeat(" ", n)
+
+// A count as a template field writes it: no thousands separators.
+//
+// The separator is `format_count`'s, and it is deliberately not here:
+// `{pos}/{len}` gains a cell the moment a run passes a thousand, and a
+// line whose fixed width grows under it is a bar that jumps sideways.
+fn plain_count(n: Int, unit: ProgUnit) -> Str
+    match unit
+        ProgItems                   => str.from_int(n)
+        ProgBytes                   => byte_text(n as Float)
+        ProgNamed(singular, plural) =>
+            str.from_int(n) + " " + word_for(n, singular, plural)
+
+// A count with the separators `format_count` publishes.
+fn grouped_count(n: Int, unit: ProgUnit) -> Str
+    match unit
+        ProgItems                   => fmt.int_grouped(n, ",")
+        ProgBytes                   => byte_text(n as Float)
+        ProgNamed(singular, plural) =>
+            fmt.int_grouped(n, ",") + " " + word_for(n, singular, plural)
+
+// The `{len}` field, which is `?` when the length is unknown.
+fn len_text(st: progstate.ProgState) -> Str
+    if progstate.has_length(st)
+        plain_count(st.length, st.unit)
+    else
+        "?"
+
+// The `{percent}` field, and `?` for a spinner.
+//
+// Truncated rather than rounded: a bar that rounded would print `100%`
+// for a run still in progress, and 0.7 arriving as 69.99999999999999
+// must not become 70 either.
+fn percent_text(st: progstate.ProgState) -> Str
+    if not progstate.has_length(st)
+        return "?"
+    str.from_int((progstate.fraction(st) * 100.0) as Int)
+
+// The `{spinner}` field: the frame the phase and the instant name.
+fn spinner_text(st: progstate.ProgState, style: progstyle.ProgStyle, at: Float) -> Str
+    match st.phase
+        ProgRunning   => progstyle.spinner_frame(style, at)
+        ProgFinished  => progstyle.finished_frame(style)
+        ProgAbandoned => progstyle.abandoned_frame(style)
+
+// The `{eta}` field, and `--` when there is no estimate.
+fn eta_text(st: progstate.ProgState, at: Float) -> Str
+    match progstate.eta(st, at)
+        Some(secs) => format_seconds(secs)
+        None       => "--"
+
+// The flexible token's text, at exactly `flex` cells.
+//
+// A bar is drawn at the width itself — `bar` answers exactly `flex`
+// cells — and every other token is measured first and then cut or
+// padded to it, so a colour code in a message costs cells only for what
+// it prints.
+fn flexible_text(tok: ProgToken, st: progstate.ProgState, style: progstyle.ProgStyle, flex: Int,
+                 w: widths.WrapWidth, at: Float) -> Str
+    if is_bar(tok)
+        progstyle.bar(style, flex, progstate.fraction(st))
+    else
+        fit_to(render_token(tok, st, style, at), w, flex)
+
+// The token a `{name}` or `{name:width}` field is, or the refusal.
+fn field_token(inner: Str, at: Int) -> Result<ProgToken, ProgTmplError>
+    let colon = str.index(inner, ":")
+    if colon == None
+        return named_token(inner, at, 0)
+    let c = colon ?? 0
+    let rest = str.slice(inner, c + 1, str.len(inner))
+    if not all_digits(rest)
+        return Err(ProgUnknownField(at, inner))
+    named_token(str.slice(inner, 0, c), at, str.to_int(rest) ?? 0)
+
+// The token a bare field name is.
+//
+// `{bytes}` is `{pos}` and `{total_bytes}` is `{len}`: indicatif's names
+// for a count whose unit is bytes, kept so that a template written for
+// it is not a template that has to be rewritten.
+fn named_token(name: Str, at: Int, width: Int) -> Result<ProgToken, ProgTmplError>
+    if name == "bar"
+        Ok(ProgBar)
+    else if name == "spinner"
+        Ok(ProgSpinnerToken)
+    else if name == "pos" or name == "bytes"
+        Ok(ProgPos)
+    else if name == "len" or name == "total_bytes"
+        Ok(ProgLen)
+    else if name == "pos_of_len"
+        Ok(ProgPosOfLen)
+    else if name == "percent"
+        Ok(ProgPercent)
+    else if name == "elapsed"
+        Ok(ProgElapsed)
+    else if name == "eta"
+        Ok(ProgEta)
+    else if name == "rate"
+        Ok(ProgRate)
+    else if name == "msg"
+        Ok(ProgMsg)
+    else if name == "pad"
+        Ok(ProgPad(width))
+    else
+        Err(ProgUnknownField(at, name))
+
 // The sentence a `Result<_, ProgTmplError>` carries.
 //
 // SPEC § 3.4 admits a type as a `Result`'s error type only when it
@@ -98,9 +379,13 @@ pub enum ProgTmplError
 //         Err(e) => println(e.message())
 // ```
 impl Error for ProgTmplError
-    // Panics with `not implemented` until the bodies land.
     fn message(self) -> Str
-        todo("progress-nv.progtmpl.ProgTmplError.message")
+        match self
+            ProgUnclosedField(at)              =>
+                "progtmpl: the `{` at byte ${at} has no `}`"
+            ProgUnknownField(at, name)         => unknown_message(at, name)
+            ProgTooManyFlexible(first, second) =>
+                "progtmpl: `${first}` and `${second}` both want the leftover width"
 
 // The default bar template.
 //
@@ -114,7 +399,7 @@ impl Error for ProgTmplError
 //     println(progtmpl.default_template_text())
 // ```
 pub fn default_template_text() -> Str []
-    todo("progress-nv.progtmpl.default_template_text")
+    "{spinner} {msg} {bar} {pos}/{len} ({percent}%) {eta}"
 
 // The default spinner template, for a bar with no length.
 //
@@ -128,7 +413,7 @@ pub fn default_template_text() -> Str []
 //     println(progtmpl.default_spinner_text())
 // ```
 pub fn default_spinner_text() -> Str []
-    todo("progress-nv.progtmpl.default_spinner_text")
+    "{spinner} {msg} {pos} ({elapsed})"
 
 // The download template `novo pkg add` would use.
 //
@@ -144,7 +429,7 @@ pub fn default_spinner_text() -> Str []
 //     println(progtmpl.download_template_text())
 // ```
 pub fn download_template_text() -> Str []
-    todo("progress-nv.progtmpl.download_template_text")
+    "{spinner} {msg:24} {bytes}/{total_bytes} {bar} {rate} {eta}"
 
 // Parse a template.
 //
@@ -160,7 +445,47 @@ pub fn download_template_text() -> Str []
 //         Ok(t)  => println("${list.len(t.tokens)}")
 // ```
 pub fn parse(text: Str) -> Result<ProgTemplate, ProgTmplError> []
-    todo("progress-nv.progtmpl.parse")
+    var toks: [ProgToken] = []
+    var i = 0
+    var start = 0
+    var bars = 0
+    var msgs = 0
+    var first_bar = 0 - 1
+    var first_msg = 0 - 1
+    while i < str.len(text)
+        if str.byte_at_or(text, i, 0) == 123
+            if i > start
+                list.push(toks, ProgLiteral(str.slice(text, start, i)))
+            let found = str.index_from(text, "}", i + 1)
+            if found == None
+                return Err(ProgUnclosedField(i))
+            let close = found ?? i
+            let tok = field_token(str.slice(text, i + 1, close), i)!
+            if is_bar(tok)
+                bars = bars + 1
+                if first_bar < 0
+                    first_bar = list.len(toks)
+            if is_msg(tok)
+                msgs = msgs + 1
+                if first_msg < 0
+                    first_msg = list.len(toks)
+            list.push(toks, tok)
+            start = close + 1
+            i = close + 1
+        else
+            i = i + 1
+    if start < str.len(text)
+        list.push(toks, ProgLiteral(str.slice(text, start, str.len(text))))
+    if bars > 1
+        return Err(ProgTooManyFlexible("bar", "bar"))
+    if bars == 1 and msgs > 0 and first_msg > first_bar
+        return Err(ProgTooManyFlexible("bar", "msg"))
+    if bars == 0 and msgs > 1
+        return Err(ProgTooManyFlexible("msg", "msg"))
+    var flex = first_bar
+    if bars == 0
+        flex = first_msg
+    Ok(ProgTemplate { tokens: toks, flexible: flex })
 
 // The default template, parsed.
 //
@@ -172,7 +497,7 @@ pub fn parse(text: Str) -> Result<ProgTemplate, ProgTmplError> []
 //     println("${list.len(progtmpl.default_template().tokens)}")
 // ```
 pub fn default_template() -> ProgTemplate []
-    todo("progress-nv.progtmpl.default_template")
+    parse(default_template_text())!
 
 // The field names this package knows, for a message that suggests one.
 //
@@ -184,7 +509,8 @@ pub fn default_template() -> ProgTemplate []
 //     println("${list.len(progtmpl.field_names())}")
 // ```
 pub fn field_names() -> [Str] []
-    todo("progress-nv.progtmpl.field_names")
+    ["spinner", "msg", "bar", "pos", "len", "bytes", "total_bytes",
+     "pos_of_len", "percent", "elapsed", "eta", "rate", "pad"]
 
 // The rendered line, into a caller's buffer.
 //
@@ -194,6 +520,13 @@ pub fn field_names() -> [Str] []
 //
 // `columns` is the terminal's width, which the caller passes; see the
 // README for why this package never asks for it.
+//
+// The line is never wider than `columns` CELLS. A terminal narrower than
+// the template's fixed fields has nothing left to take the excess out
+// of, and `progtmpl.fixed_width` is how a caller asks that before it
+// renders; what comes back in that case is the line cut at `columns`,
+// because a line one cell too long wraps and a wrapped line is a
+// multi-bar's cursor arithmetic walking up the screen.
 //
 // ```novo
 // use progstate
@@ -210,7 +543,29 @@ pub fn field_names() -> [Str] []
 // ```
 pub fn render_into(out: [u8], t: ProgTemplate, st: progstate.ProgState, style: progstyle.ProgStyle,
                    columns: Int, w: widths.WrapWidth, at: Float) -> [u8] []
-    todo("progress-nv.progtmpl.render_into")
+    let fixed = fixed_width(t, st, style, w, at)
+    let rest = columns - fixed
+    var flex = rest
+    var over = 0
+    if rest < 0
+        flex = 0
+        over = 0 - rest
+    var out_next = out[:]
+    for i in 0..list.len(t.tokens)
+        let tok = t.tokens[i]
+        if i == t.flexible
+            out_next = put_bytes(out_next, flexible_text(tok, st, style, flex,
+                                                         w, at))
+        else if is_msg(tok) and over > 0
+            out_next = put_bytes(out_next, shrink_msg(st.message, w, over))
+        else
+            out_next = put_bytes(out_next, render_token(tok, st, style, at))
+    if over > 0
+        let text = bytes.byte_list_to_str(out_next)
+        if visible(text, w) > columns
+            let cut = str.slice(text, 0, visible_prefix(text, w, columns))
+            return put_bytes(out, cut)
+    out_next
 
 // The same line, as text.
 //
@@ -229,7 +584,7 @@ pub fn render_into(out: [u8], t: ProgTemplate, st: progstate.ProgState, style: p
 // ```
 pub fn render(t: ProgTemplate, st: progstate.ProgState, style: progstyle.ProgStyle, columns: Int,
               w: widths.WrapWidth, at: Float) -> Str []
-    todo("progress-nv.progtmpl.render")
+    bytes.byte_list_to_str(render_into([], t, st, style, columns, w, at))
 
 // The width rule: unicode-nv's `char_width`, as textwrap-nv's
 // `WrapWidth`.
@@ -247,7 +602,7 @@ pub fn render(t: ProgTemplate, st: progstate.ProgState, style: progstyle.ProgSty
 //     println("${cells}")
 // ```
 pub fn width_rule() -> widths.WrapWidth []
-    todo("progress-nv.progtmpl.width_rule")
+    widths.unicode_width()
 
 // The width rule for a terminal that draws ambiguous-width characters
 // wide.
@@ -264,7 +619,7 @@ pub fn width_rule() -> widths.WrapWidth []
 //     println("${cells}")
 // ```
 pub fn width_rule_cjk() -> widths.WrapWidth []
-    todo("progress-nv.progtmpl.width_rule_cjk")
+    WrapWidth { of_char: uwidth.char_width_cjk }
 
 // How wide the line would be with the flexible field given nothing.
 //
@@ -283,7 +638,11 @@ pub fn width_rule_cjk() -> widths.WrapWidth []
 // ```
 pub fn fixed_width(t: ProgTemplate, st: progstate.ProgState, style: progstyle.ProgStyle,
                    w: widths.WrapWidth, at: Float) -> Int []
-    todo("progress-nv.progtmpl.fixed_width")
+    var total = 0
+    for i in 0..list.len(t.tokens)
+        if i != t.flexible
+            total = total + visible(render_token(t.tokens[i], st, style, at), w)
+    total
 
 // How many columns the flexible field gets at this width.
 //
@@ -302,7 +661,11 @@ pub fn fixed_width(t: ProgTemplate, st: progstate.ProgState, style: progstyle.Pr
 // ```
 pub fn flexible_width(t: ProgTemplate, st: progstate.ProgState, style: progstyle.ProgStyle,
                       columns: Int, w: widths.WrapWidth, at: Float) -> Int []
-    todo("progress-nv.progtmpl.flexible_width")
+    let rest = columns - fixed_width(t, st, style, w, at)
+    if rest < 0
+        0
+    else
+        rest
 
 // One token rendered on its own, at its natural width.
 //
@@ -321,7 +684,19 @@ pub fn flexible_width(t: ProgTemplate, st: progstate.ProgState, style: progstyle
 // ```
 pub fn render_token(tok: ProgToken, st: progstate.ProgState, style: progstyle.ProgStyle,
                     at: Float) -> Str []
-    todo("progress-nv.progtmpl.render_token")
+    match tok
+        ProgLiteral(text) => text
+        ProgBar           => ""
+        ProgSpinnerToken  => spinner_text(st, style, at)
+        ProgPos           => plain_count(st.position, st.unit)
+        ProgLen           => len_text(st)
+        ProgPosOfLen      => plain_count(st.position, st.unit) + "/" + len_text(st)
+        ProgPercent       => percent_text(st)
+        ProgElapsed       => format_seconds(progstate.elapsed(st, at))
+        ProgEta           => eta_text(st, at)
+        ProgRate          => format_rate(progstate.rate(st, at), st.unit)
+        ProgMsg           => st.message
+        ProgPad(columns)  => spaces(columns)
 
 // A count in the state's unit: `1,024` for items, `1.0 KiB` for bytes.
 //
@@ -332,7 +707,7 @@ pub fn render_token(tok: ProgToken, st: progstate.ProgState, style: progstyle.Pr
 //     println(progtmpl.format_count(1024, ProgBytes))
 // ```
 pub fn format_count(n: Int, unit: ProgUnit) -> Str []
-    todo("progress-nv.progtmpl.format_count")
+    grouped_count(n, unit)
 
 // A rate in the state's unit: `1.4 MiB/s`, `1,200 rows/s`.
 //
@@ -346,7 +721,14 @@ pub fn format_count(n: Int, unit: ProgUnit) -> Str []
 //     println(progtmpl.format_rate(1048576.0, ProgBytes))
 // ```
 pub fn format_rate(per_second: Float, unit: ProgUnit) -> Str []
-    todo("progress-nv.progtmpl.format_rate")
+    if per_second <= 0.0
+        return "--"
+    let r = math.round(per_second) as Int
+    match unit
+        ProgItems                   => fmt.int_grouped(r, ",") + "/s"
+        ProgBytes                   => byte_text(per_second) + "/s"
+        ProgNamed(singular, plural) =>
+            fmt.int_grouped(r, ",") + " " + word_for(r, singular, plural) + "/s"
 
 // A duration in humantime-nv's words, or `--`.
 //
@@ -359,4 +741,8 @@ pub fn format_rate(per_second: Float, unit: ProgUnit) -> Str []
 //     println(progtmpl.format_seconds(150.0))
 // ```
 pub fn format_seconds(secs: Float) -> Str []
-    todo("progress-nv.progtmpl.format_seconds")
+    if secs < 0.0
+        return "--"
+    let whole = secs as Int
+    let nanos = ((secs - whole as Float) * 1000000000.0) as Int
+    humantime.format_duration_from(htdur.new(whole, nanos), htdur.from_secs(1))

@@ -1,7 +1,5 @@
 // progstyle.nv — the glyphs, and the spinner as a function of a tick.
 //
-// Every body here is a `todo()`; the signatures are the design.
-//
 // A SPINNER FRAME IS A FUNCTION OF THE INSTANT, not of a counter the
 // spinner keeps.  `spinner_frame(style, at)` is `[]` and total, which
 // means two bars drawn in one frame are in step, a spinner drawn from a
@@ -23,6 +21,11 @@
 // part is a bar that looks stuck, which is what an ASCII bar is, and
 // saying so in the type is better than discovering it.
 
+use std.list
+use std.math
+use std.str
+use widths
+
 // How a bar is drawn.
 pub struct ProgStyle
     // The character the filled part of the bar is made of.
@@ -43,6 +46,56 @@ pub struct ProgStyle
     // How long one spinner frame lasts, in seconds.
     spinner_period: Float
 
+// ── the private arithmetic ─────────────────────────────────────────────
+
+// `x` forced into `0.0 ..= 1.0`.
+fn clamp_unit(x: Float) -> Float
+    if x < 0.0
+        0.0
+    else if x > 1.0
+        1.0
+    else
+        x
+
+// `glyph` repeated `n` cells, and nothing at all for an `n` below one.
+//
+// By CELLS and not by bytes: a style whose glyph is not one cell wide
+// is a style that does not line up, and `is_ascii` is the question
+// about the glyph rather than about this call.
+fn repeat_cells(glyph: Str, n: Int) -> Str
+    if n <= 0
+        return ""
+    str.repeat(glyph, n)
+
+// The display width of a run of glyphs, in cells.
+fn cells(text: Str) -> Int
+    widths.str_width(widths.unicode_width(), text)
+
+// Whether every byte of `text` is ASCII, which is the same question as
+// whether every codepoint is.
+fn is_ascii_text(text: Str) -> Bool
+    var i = 0
+    while i < str.len(text)
+        if str.byte_at_or(text, i, 0) > 127
+            return false
+        i = i + 1
+    true
+
+// The style with four fields replaced, which is what the builders are.
+fn same_style(s: ProgStyle, filled: Str, empty: Str, open: Str, close: Str) -> ProgStyle
+    ProgStyle { filled: filled, empty: empty, partials: s.partials,
+                open: open, close: close, spinner: s.spinner,
+                spinner_period: s.spinner_period }
+
+// `text`'s bytes appended to `out`, answered as a new list.
+fn put_bytes(out: [u8], text: Str) -> [u8]
+    var next = out[:]
+    var i = 0
+    while i < str.len(text)
+        list.push(next, str.byte_at_or(text, i, 0) as u8)
+        i = i + 1
+    next
+
 // The default style: Unicode blocks, no brackets, the braille spinner.
 //
 // ```novo
@@ -52,7 +105,11 @@ pub struct ProgStyle
 //     println(progstyle.style().filled)
 // ```
 pub fn style() -> ProgStyle []
-    todo("progress-nv.progstyle.style")
+    ProgStyle { filled: "█", empty: " ",
+                partials: ["▏", "▎", "▍", "▌", "▋", "▊", "▉"],
+                open: "", close: "",
+                spinner: ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"],
+                spinner_period: 0.1 }
 
 // A style made of ASCII only: `#` and `-`, `[` and `]`, and the
 // four-frame `/-\|` spinner.
@@ -68,7 +125,9 @@ pub fn style() -> ProgStyle []
 //     println(progstyle.ascii().filled)
 // ```
 pub fn ascii() -> ProgStyle []
-    todo("progress-nv.progstyle.ascii")
+    ProgStyle { filled: "#", empty: "-", partials: [], open: "[",
+                close: "]", spinner: ["/", "-", "\\", "|"],
+                spinner_period: 0.25 }
 
 // A style with no bar at all: the spinner and nothing else.
 //
@@ -80,7 +139,9 @@ pub fn ascii() -> ProgStyle []
 //     println("${list.len(progstyle.spinner_only().partials)}")
 // ```
 pub fn spinner_only() -> ProgStyle []
-    todo("progress-nv.progstyle.spinner_only")
+    let s = style()
+    ProgStyle { filled: "", empty: "", partials: [], open: "", close: "",
+                spinner: s.spinner, spinner_period: s.spinner_period }
 
 // The style with different bar characters.
 //
@@ -91,7 +152,7 @@ pub fn spinner_only() -> ProgStyle []
 //     println(progstyle.with_chars(progstyle.style(), "=", ".").filled)
 // ```
 pub fn with_chars(s: ProgStyle, filled: Str, empty: Str) -> ProgStyle []
-    todo("progress-nv.progstyle.with_chars")
+    same_style(s, filled, empty, s.open, s.close)
 
 // The style with different partial characters.
 //
@@ -103,7 +164,9 @@ pub fn with_chars(s: ProgStyle, filled: Str, empty: Str) -> ProgStyle []
 //     println("${list.len(progstyle.with_partials(progstyle.style(), []).partials)}")
 // ```
 pub fn with_partials(s: ProgStyle, partials: [Str]) -> ProgStyle []
-    todo("progress-nv.progstyle.with_partials")
+    ProgStyle { filled: s.filled, empty: s.empty, partials: partials,
+                open: s.open, close: s.close, spinner: s.spinner,
+                spinner_period: s.spinner_period }
 
 // The style with brackets around the bar.
 //
@@ -114,7 +177,7 @@ pub fn with_partials(s: ProgStyle, partials: [Str]) -> ProgStyle []
 //     println(progstyle.with_ends(progstyle.style(), "[", "]").open)
 // ```
 pub fn with_ends(s: ProgStyle, open: Str, close: Str) -> ProgStyle []
-    todo("progress-nv.progstyle.with_ends")
+    same_style(s, s.filled, s.empty, open, close)
 
 // The style with different spinner frames.
 //
@@ -127,7 +190,9 @@ pub fn with_ends(s: ProgStyle, open: Str, close: Str) -> ProgStyle []
 //     println("${list.len(s.spinner)}")
 // ```
 pub fn with_spinner(s: ProgStyle, frames: [Str], period: Float) -> ProgStyle []
-    todo("progress-nv.progstyle.with_spinner")
+    ProgStyle { filled: s.filled, empty: s.empty, partials: s.partials,
+                open: s.open, close: s.close, spinner: frames,
+                spinner_period: period }
 
 // The bar, `columns` cells wide, at this fraction.
 //
@@ -143,7 +208,24 @@ pub fn with_spinner(s: ProgStyle, frames: [Str], period: Float) -> ProgStyle []
 //     println(progstyle.bar(progstyle.style(), 20, 0.25))
 // ```
 pub fn bar(s: ProgStyle, columns: Int, fraction: Float) -> Str []
-    todo("progress-nv.progstyle.bar")
+    if columns <= 0
+        return ""
+    let inner = columns - cells(s.open) - cells(s.close)
+    if inner <= 0
+        return str.slice(s.open + s.close, 0, widths.fit_prefix(
+            widths.unicode_width(), s.open + s.close, columns))
+    let per = list.len(s.partials) + 1
+    let slots = inner * per
+    let reached = (clamp_unit(fraction) * slots as Float) as Int
+    let whole = reached / per
+    let part = reached % per
+    let used = whole + (if part > 0 then 1 else 0)
+    var out = s.open
+    out = out + repeat_cells(s.filled, whole)
+    if part > 0
+        out = out + s.partials[part - 1]
+    out = out + repeat_cells(s.empty, inner - used)
+    out + s.close
 
 // The bar, into a caller's buffer.
 //
@@ -155,7 +237,7 @@ pub fn bar(s: ProgStyle, columns: Int, fraction: Float) -> Str []
 //     println("${list.len(progstyle.bar_into([], progstyle.style(), 20, 0.25))}")
 // ```
 pub fn bar_into(out: [u8], s: ProgStyle, columns: Int, fraction: Float) -> [u8] []
-    todo("progress-nv.progstyle.bar_into")
+    put_bytes(out, bar(s, columns, fraction))
 
 // How many distinct positions a bar of this width can show.
 //
@@ -170,7 +252,9 @@ pub fn bar_into(out: [u8], s: ProgStyle, columns: Int, fraction: Float) -> [u8] 
 //     println("${progstyle.filled_parts(progstyle.ascii(), 20)}")
 // ```
 pub fn filled_parts(s: ProgStyle, columns: Int) -> Int []
-    todo("progress-nv.progstyle.filled_parts")
+    if columns <= 0
+        return 0
+    columns * (list.len(s.partials) + 1)
 
 // The spinner's frame at this instant.
 //
@@ -185,7 +269,18 @@ pub fn filled_parts(s: ProgStyle, columns: Int) -> Int []
 //     println(progstyle.spinner_frame(progstyle.style(), 1.5))
 // ```
 pub fn spinner_frame(s: ProgStyle, at: Float) -> Str []
-    todo("progress-nv.progstyle.spinner_frame")
+    let n = list.len(s.spinner)
+    if n == 0
+        return ""
+    let period = if s.spinner_period > 0.0
+        s.spinner_period
+    else
+        1.0
+    var i = math.floor(at / period) as Int
+    i = i % n
+    if i < 0
+        i = i + n
+    s.spinner[i]
 
 // The frame a finished bar's spinner position shows: a tick.
 //
@@ -200,7 +295,10 @@ pub fn spinner_frame(s: ProgStyle, at: Float) -> Str []
 //     println(progstyle.finished_frame(progstyle.style()))
 // ```
 pub fn finished_frame(s: ProgStyle) -> Str []
-    todo("progress-nv.progstyle.finished_frame")
+    if is_ascii(s)
+        "+"
+    else
+        "✔"
 
 // The frame an abandoned bar's spinner position shows: a cross.
 //
@@ -211,7 +309,10 @@ pub fn finished_frame(s: ProgStyle) -> Str []
 //     println(progstyle.abandoned_frame(progstyle.style()))
 // ```
 pub fn abandoned_frame(s: ProgStyle) -> Str []
-    todo("progress-nv.progstyle.abandoned_frame")
+    if is_ascii(s)
+        "x"
+    else
+        "✖"
 
 // Whether every glyph in the style is ASCII.
 //
@@ -225,4 +326,15 @@ pub fn abandoned_frame(s: ProgStyle) -> Str []
 //     println("${progstyle.is_ascii(progstyle.ascii())}")
 // ```
 pub fn is_ascii(s: ProgStyle) -> Bool []
-    todo("progress-nv.progstyle.is_ascii")
+    if not is_ascii_text(s.filled) or not is_ascii_text(s.empty)
+        return false
+    if not is_ascii_text(s.open) or not is_ascii_text(s.close)
+        return false
+    if list.len(s.partials) > 0
+        return false
+    var i = 0
+    while i < list.len(s.spinner)
+        if not is_ascii_text(s.spinner[i])
+            return false
+        i = i + 1
+    true

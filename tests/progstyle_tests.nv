@@ -1,8 +1,5 @@
 // progstyle_tests.nv — the glyphs, and the spinner that has no counter.
 //
-// RED ON PURPOSE: every body under `src/` is a `todo()`, so every
-// assertion here reaches `not implemented: progress-nv.<module>.<fn>`.
-//
 // THE SPINNER TEST IS THE ONE THAT MATTERS.  A spinner frame here is a
 // function of the instant, so two spinners drawn in one frame are in
 // step and a replay looks the way the run looked — and that is a
@@ -76,7 +73,7 @@ fn test_a_style_says_whether_it_is_safe_for_a_log_file() [io]
     test.assert(progstyle.is_ascii(progstyle.ascii()))
 
     test.case("the default one is not")
-    test.assert(progstyle.is_ascii(progstyle.style()) == false)
+    test.assert(not progstyle.is_ascii(progstyle.style()))
 
 @test
 fn test_a_style_is_built_one_field_at_a_time() [io]

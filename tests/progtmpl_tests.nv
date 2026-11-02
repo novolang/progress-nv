@@ -1,8 +1,5 @@
 // progtmpl_tests.nv — the line, measured in cells.
 //
-// RED ON PURPOSE: every body under `src/` is a `todo()`, so every
-// assertion here reaches `not implemented: progress-nv.<module>.<fn>`.
-//
 // TWO THINGS ARE WORTH ASSERTING HERE AND NOTHING ELSE IS.  A template
 // that does not parse must say where — indicatif drops a misspelled
 // field silently, and a person's bar is then missing a number with no
@@ -61,7 +58,7 @@ fn test_a_rendered_line_is_exactly_the_width_it_was_given() [io]
     test.assert(widths.str_width(progtmpl.width_rule(), line) == 80)
 
     test.case("and no newline in it")
-    test.assert(str.contains(line, "\n") == false)
+    test.assert(not str.contains(line, "\n"))
 
 @test
 fn test_a_wide_message_is_measured_in_cells_and_not_in_bytes() [io]

@@ -1,7 +1,5 @@
 // progstate.nv — the bar as a value, with the clock outside it.
 //
-// Every body here is a `todo()`; the signatures are the design.
-//
 // THE LOAD-BEARING DECISION: `ProgState` IS A VALUE AND THE INSTANT IS
 // AN ARGUMENT.  Nothing in this module reads a clock, writes a byte or
 // knows what a terminal is.  `advance(st, 1, at)` answers a new state;
@@ -108,6 +106,140 @@ pub struct ProgState
     // not this module's business.
     message: Str
 
+// ── the private arithmetic ─────────────────────────────────────────────
+
+// The length a bar with no known length carries.  Negative, because 0
+// is a real length: a task with nothing to do.
+fn length_unknown() -> Int
+    -1
+
+// A span of `secs` seconds as humantime-nv's duration.
+//
+// A negative answers zero, which every `htdur` constructor answers for
+// a negative anyway.
+fn duration_of(secs: Float) -> HtDuration
+    if secs <= 0.0
+        return htdur.zero()
+    let whole = secs as Int
+    htdur.new(whole, ((secs - whole as Float) * 1000000000.0) as Int)
+
+// The instant an elapsed time is measured to: this one while the bar is
+// going, the last update once it has stopped.
+fn end_at(st: ProgState, at: Float) -> Float
+    if is_running(st)
+        at
+    else
+        st.updated_at
+
+// `x` forced into `0.0 ..= 1.0`.
+fn clamp_unit(x: Float) -> Float
+    if x < 0.0
+        0.0
+    else if x > 1.0
+        1.0
+    else
+        x
+
+// `samples` with one more on the end, trimmed to `window`.
+//
+// A window of 0 keeps every sample, which is what "the average since
+// the start" costs.  The list is cloned first: a plain struct is a
+// reference, and a state copied into a log must not gain a sample
+// through the copy.
+fn recorded(samples: [ProgSample], window: Int, at: Float, position: Int) -> [ProgSample]
+    var next = list.clone(samples)
+    list.push(next, ProgSample { at: at, position: position })
+    if window > 0 and list.len(next) > window
+        return list.slice(next, list.len(next) - window, list.len(next))
+    next
+
+// The rate between two samples, or 0.0 when no time passed between
+// them.
+fn span_rate(first: ProgSample, last: ProgSample) -> Float
+    let dt = last.at - first.at
+    if dt <= 0.0
+        0.0
+    else
+        (last.position - first.position) as Float / dt
+
+// The samples the rate is taken over, with the instant itself as the
+// newest one when it is later than the newest sample.  A rate that
+// ignored `at` would not fall while a bar was stalled.
+fn rate_samples(st: ProgState, at: Float) -> [ProgSample]
+    if list.len(st.samples) == 0
+        // cov: skip — the only caller answers zero below two samples, so
+        // the list has an element here.  The guard is what keeps a call
+        // with no samples from indexing off the front of it.
+        return []
+    let last = st.samples[list.len(st.samples) - 1]
+    if at <= last.at
+        return list.clone(st.samples)
+    recorded(st.samples, 0, at, st.position)
+
+// The mean of the interval rates, the newest weighted 1.0 and each
+// older one multiplied by `1 - alpha` again.
+//
+// The intervals are used rather than the samples so that one long gap
+// cannot outvote a run of short ones, and the weight is the decay the
+// `ProgSmoothing` names rather than a second policy invented here.
+fn decayed_rate(samples: [ProgSample], alpha: Float) -> Float
+    var wsum = 0.0
+    var vsum = 0.0
+    var w = 1.0
+    var i = list.len(samples) - 1
+    while i > 0
+        let r = span_rate(samples[i - 1], samples[i])
+        vsum = vsum + w * r
+        wsum = wsum + w
+        w = w * (1.0 - clamp_unit(alpha))
+        i = i - 1
+    if wsum <= 0.0
+        // cov: skip — the only caller answers zero below two samples, so
+        // the weight sum is at least 1.0 here.  The branch is what makes a
+        // one-sample call answer zero rather than divide by it.
+        0.0
+    else
+        vsum / wsum
+
+// The state with three fields replaced, which is what the builders are.
+fn same_states(st: ProgState, unit: ProgUnit, s: ProgSmoothing, message: Str) -> ProgState
+    ProgState { position: st.position, length: st.length,
+                started_at: st.started_at, updated_at: st.updated_at,
+                phase: st.phase, unit: unit, smoothing: s,
+                samples: st.samples, message: message }
+
+// The state moved to `to` at `at`, in `phase`, with the sample recorded
+// and the window trimmed.
+fn moved_to(st: ProgState, to: Int, at: Float, phase: ProgPhase) -> ProgState
+    ProgState { position: to, length: st.length, started_at: st.started_at,
+                updated_at: at, phase: phase, unit: st.unit,
+                smoothing: st.smoothing,
+                samples: recorded(st.samples, st.smoothing.window, at, to),
+                message: st.message }
+
+// The rate the whole run averages to, including the sample in flight.
+fn whole_run_rate(st: ProgState, at: Float) -> Float
+    let span = end_at(st, at) - st.started_at
+    if span <= 0.0
+        0.0
+    else
+        st.position as Float / span
+
+// The rate over the state's window, or 0.0 when there is not enough
+// history to divide by.
+//
+// A window of 0 is the average since the start — the whole sample list
+// is kept for exactly that — and a window of n is the decayed mean of
+// the last n samples, so a stall moves the estimate within a second or
+// two rather than over the whole run.
+fn smoothed_rate(st: ProgState, at: Float) -> Float
+    if list.len(st.samples) < 2
+        return 0.0
+    if st.smoothing.window <= 0
+        return whole_run_rate(st, at)
+    let s = rate_samples(st, at)
+    decayed_rate(s, st.smoothing.alpha)
+
 // The default smoothing: a window of 16 samples, alpha 0.1.
 //
 // indicatif's numbers, because they are what a person's expectation of
@@ -120,7 +252,7 @@ pub struct ProgState
 //     println("${progstate.smoothing().window}")
 // ```
 pub fn smoothing() -> ProgSmoothing []
-    todo("progress-nv.progstate.smoothing")
+    ProgSmoothing { window: 16, alpha: 0.1 }
 
 // Smoothing over the whole run: no window, no decay.
 //
@@ -134,7 +266,7 @@ pub fn smoothing() -> ProgSmoothing []
 //     println("${progstate.uniform_smoothing().window}")
 // ```
 pub fn uniform_smoothing() -> ProgSmoothing []
-    todo("progress-nv.progstate.uniform_smoothing")
+    ProgSmoothing { window: 0, alpha: 0.0 }
 
 // A bar with a known length, starting now.
 //
@@ -148,7 +280,10 @@ pub fn uniform_smoothing() -> ProgSmoothing []
 //     println("${progstate.start(1000, 0.0).length}")
 // ```
 pub fn start(length: Int, at: Float) -> ProgState []
-    todo("progress-nv.progstate.start")
+    ProgState { position: 0, length: length, started_at: at,
+                updated_at: at, phase: ProgRunning, unit: ProgItems,
+                smoothing: smoothing(),
+                samples: [ProgSample { at: at, position: 0 }], message: "" }
 
 // A spinner: the same value with no length.
 //
@@ -163,7 +298,7 @@ pub fn start(length: Int, at: Float) -> ProgState []
 //     println("${progstate.start_spinner(0.0).length}")
 // ```
 pub fn start_spinner(at: Float) -> ProgState []
-    todo("progress-nv.progstate.start_spinner")
+    start(length_unknown(), at)
 
 // The state with a different unit.
 //
@@ -175,7 +310,7 @@ pub fn start_spinner(at: Float) -> ProgState []
 //     println("${progstate.has_length(st)}")
 // ```
 pub fn with_unit(st: ProgState, unit: ProgUnit) -> ProgState []
-    todo("progress-nv.progstate.with_unit")
+    same_states(st, unit, st.smoothing, st.message)
 
 // The state with different smoothing.
 //
@@ -188,7 +323,7 @@ pub fn with_unit(st: ProgState, unit: ProgUnit) -> ProgState []
 //     println("${st.smoothing.window}")
 // ```
 pub fn with_smoothing(st: ProgState, s: ProgSmoothing) -> ProgState []
-    todo("progress-nv.progstate.with_smoothing")
+    same_states(st, st.unit, s, st.message)
 
 // The state with a message.
 //
@@ -202,7 +337,7 @@ pub fn with_smoothing(st: ProgState, s: ProgSmoothing) -> ProgState []
 //     println(progstate.with_message(progstate.start(10, 0.0), "unpacking").message)
 // ```
 pub fn with_message(st: ProgState, message: Str) -> ProgState []
-    todo("progress-nv.progstate.with_message")
+    same_states(st, st.unit, st.smoothing, message)
 
 // The state with a different length — an estimate corrected.
 //
@@ -217,7 +352,10 @@ pub fn with_message(st: ProgState, message: Str) -> ProgState []
 //     println("${progstate.with_length(progstate.start_spinner(0.0), 500).length}")
 // ```
 pub fn with_length(st: ProgState, length: Int) -> ProgState []
-    todo("progress-nv.progstate.with_length")
+    ProgState { position: st.position, length: length,
+                started_at: st.started_at, updated_at: st.updated_at,
+                phase: st.phase, unit: st.unit, smoothing: st.smoothing,
+                samples: st.samples, message: st.message }
 
 // The state `delta` further on, at this instant.
 //
@@ -231,7 +369,8 @@ pub fn with_length(st: ProgState, length: Int) -> ProgState []
 //     println("${progstate.advance(progstate.start(1000, 0.0), 10, 1.0).position}")
 // ```
 pub fn advance(st: ProgState, delta: Int, at: Float) -> ProgState []
-    todo("progress-nv.progstate.advance")
+    let to = st.position + delta
+    moved_to(st, to, at, st.phase)
 
 // The state at an absolute position.
 //
@@ -245,7 +384,7 @@ pub fn advance(st: ProgState, delta: Int, at: Float) -> ProgState []
 //     println("${progstate.set_position(progstate.start(1000, 0.0), 300, 1.0).position}")
 // ```
 pub fn set_position(st: ProgState, position: Int, at: Float) -> ProgState []
-    todo("progress-nv.progstate.set_position")
+    moved_to(st, position, at, st.phase)
 
 // The state, finished: position set to length, phase `ProgFinished`.
 //
@@ -256,7 +395,11 @@ pub fn set_position(st: ProgState, position: Int, at: Float) -> ProgState []
 //     println("${progstate.finish(progstate.start(1000, 0.0), 10.0).position}")
 // ```
 pub fn finish(st: ProgState, at: Float) -> ProgState []
-    todo("progress-nv.progstate.finish")
+    let to = if has_length(st)
+        st.length
+    else
+        st.position
+    moved_to(st, to, at, ProgFinished)
 
 // The state, given up on: the position stays where it was, phase
 // `ProgAbandoned`.
@@ -272,7 +415,7 @@ pub fn finish(st: ProgState, at: Float) -> ProgState []
 //     println("${progstate.is_running(st)}")
 // ```
 pub fn abandon(st: ProgState, at: Float) -> ProgState []
-    todo("progress-nv.progstate.abandon")
+    moved_to(st, st.position, at, ProgAbandoned)
 
 // Whether the length is known.
 //
@@ -283,7 +426,7 @@ pub fn abandon(st: ProgState, at: Float) -> ProgState []
 //     println("${progstate.has_length(progstate.start_spinner(0.0))}")
 // ```
 pub fn has_length(st: ProgState) -> Bool []
-    todo("progress-nv.progstate.has_length")
+    st.length >= 0
 
 // Whether the bar is still going.
 //
@@ -294,7 +437,7 @@ pub fn has_length(st: ProgState) -> Bool []
 //     println("${progstate.is_running(progstate.start(10, 0.0))}")
 // ```
 pub fn is_running(st: ProgState) -> Bool []
-    todo("progress-nv.progstate.is_running")
+    st.phase == ProgRunning
 
 // How far along, between 0.0 and 1.0.
 //
@@ -309,7 +452,11 @@ pub fn is_running(st: ProgState) -> Bool []
 //     println("${progstate.fraction(progstate.set_position(progstate.start(1000, 0.0), 250, 1.0))}")
 // ```
 pub fn fraction(st: ProgState) -> Float []
-    todo("progress-nv.progstate.fraction")
+    if not has_length(st)
+        return 0.0
+    if st.length <= 0
+        return 1.0
+    math.clamp(st.position as Float / st.length as Float, 0.0, 1.0)
 
 // What remains, or `0 - 1` when the length is unknown.
 //
@@ -320,7 +467,10 @@ pub fn fraction(st: ProgState) -> Float []
 //     println("${progstate.remaining(progstate.start(1000, 0.0))}")
 // ```
 pub fn remaining(st: ProgState) -> Int []
-    todo("progress-nv.progstate.remaining")
+    if has_length(st)
+        st.length - st.position
+    else
+        length_unknown()
 
 // How long it has been running, in seconds, at this instant.
 //
@@ -334,7 +484,11 @@ pub fn remaining(st: ProgState) -> Int []
 //     println("${progstate.elapsed(progstate.start(10, 0.0), 3.5)}")
 // ```
 pub fn elapsed(st: ProgState, at: Float) -> Float []
-    todo("progress-nv.progstate.elapsed")
+    let span = end_at(st, at) - st.started_at
+    if span < 0.0
+        0.0
+    else
+        span
 
 // Units per second, smoothed as the state's `ProgSmoothing` says.
 //
@@ -349,7 +503,7 @@ pub fn elapsed(st: ProgState, at: Float) -> Float []
 //     println("${progstate.rate(progstate.start(1000, 0.0), 1.0)}")
 // ```
 pub fn rate(st: ProgState, at: Float) -> Float []
-    todo("progress-nv.progstate.rate")
+    smoothed_rate(st, at)
 
 // The unsmoothed rate over the whole run, for comparison.
 //
@@ -364,7 +518,7 @@ pub fn rate(st: ProgState, at: Float) -> Float []
 //     println("${progstate.mean_rate(progstate.start(1000, 0.0), 1.0)}")
 // ```
 pub fn mean_rate(st: ProgState, at: Float) -> Float []
-    todo("progress-nv.progstate.mean_rate")
+    whole_run_rate(st, at)
 
 // How long the rest will take, in seconds — or `None`.
 //
@@ -383,7 +537,17 @@ pub fn mean_rate(st: ProgState, at: Float) -> Float []
 //         None       => println("not yet")
 // ```
 pub fn eta(st: ProgState, at: Float) -> ?Float []
-    todo("progress-nv.progstate.eta")
+    if not has_length(st)
+        return None
+    if st.position <= 0
+        return None
+    let left = remaining(st)
+    if left <= 0
+        return None
+    let r = smoothed_rate(st, at)
+    if r <= 0.0
+        return None
+    Some(left as Float / r)
 
 // The ETA as humantime-nv's duration, for the words.
 //
@@ -404,7 +568,9 @@ pub fn eta(st: ProgState, at: Float) -> ?Float []
 //     println("${htdur.as_secs(d)}")
 // ```
 pub fn eta_duration(st: ProgState, at: Float) -> HtDuration []
-    todo("progress-nv.progstate.eta_duration")
+    match eta(st, at)
+        Some(secs) => duration_of(secs)
+        None       => htdur.zero()
 
 // Whether there is an estimate at all.
 //
@@ -420,7 +586,7 @@ pub fn eta_duration(st: ProgState, at: Float) -> HtDuration []
 //     println("${yet}")
 // ```
 pub fn has_eta(st: ProgState, at: Float) -> Bool []
-    todo("progress-nv.progstate.has_eta")
+    eta(st, at) != None
 
 // The elapsed time as humantime-nv's duration.
 //
@@ -433,7 +599,7 @@ pub fn has_eta(st: ProgState, at: Float) -> Bool []
 //     println("${htdur.as_secs(d)}")
 // ```
 pub fn elapsed_duration(st: ProgState, at: Float) -> HtDuration []
-    todo("progress-nv.progstate.elapsed_duration")
+    duration_of(elapsed(st, at))
 
 // When it is expected to finish, as an instant — or `None`.
 //
@@ -449,7 +615,9 @@ pub fn elapsed_duration(st: ProgState, at: Float) -> HtDuration []
 //         None     => println("not yet")
 // ```
 pub fn eta_at(st: ProgState, at: Float) -> ?Float []
-    todo("progress-nv.progstate.eta_at")
+    match eta(st, at)
+        Some(secs) => Some(at + secs)
+        None       => None
 
 // The most recent sample, or `None`.
 //
@@ -462,4 +630,7 @@ pub fn eta_at(st: ProgState, at: Float) -> ?Float []
 //         None    => println("none yet")
 // ```
 pub fn last_sample(st: ProgState) -> ?ProgSample []
-    todo("progress-nv.progstate.last_sample")
+    let n = list.len(st.samples)
+    if n == 0
+        return None
+    Some(st.samples[n - 1])

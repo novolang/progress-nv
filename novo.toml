@@ -1,15 +1,10 @@
 [package]
 name        = "progress-nv"
-version     = "0.0.3"
-description = "Progress bars and spinners that take the writer rather than printing: a ProgState is a value, rendering it is a pure function, the clock and the terminal width arrive as arguments, and the only effectful functions are the ones that hand bytes to a caller's Write.  The redraw rate is a value, a non-TTY writer gets milestone lines instead of escape sequences, and the width is counted in CELLS through unicode-nv.  Interface only — every body is a todo()."
+version     = "0.1.0"
+description = "Progress bars and spinners that take the writer rather than printing: a ProgState is a value, rendering it is a pure function, the clock and the terminal width arrive as arguments, and the only effectful functions are the ones that hand bytes to a caller's Write.  The redraw rate is a value, a non-TTY writer gets milestone lines instead of escape sequences, and the width is counted in CELLS through unicode-nv."
 license     = "Apache-2.0"
 
-# An INTERFACE release: every `pub fn` body is a `todo()`, so the
-# signatures and the effect rows are published and nothing is
-# implemented.  `novo pkg publish` recognises the shape and requires
-# both the draft stability and the 0.0.x version; the first
-# implementation is the 0.1.0 published over it.
-stability   = "draft"
+stability   = "experimental"
 
 # `host`, and one function is the whole reason.
 #
@@ -32,7 +27,7 @@ category    = "tooling"
 tags        = ["progress", "indicatif", "tqdm", "spinner", "bar", "terminal", "cli"]
 repository  = "https://github.com/novolang/progress-nv"
 maintainers = ["novo-lang"]
-novo        = ">= 0.8.9"
+novo        = ">= 0.20.2"
 
 # A library: no `main`, so `novo pkg build` type-checks and
 # effect-checks every module under `src/` and writes no binary.

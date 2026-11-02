@@ -1,10 +1,6 @@
 // progstate_tests.nv — the arithmetic a bar is, asserted without
 // waiting for it.
 //
-// RED ON PURPOSE: every body under `src/` is a `todo()`, so every
-// assertion here reaches `not implemented: progress-nv.<module>.<fn>`.
-// That is the expected result until the bodies land.
-//
 // THIS FILE IS THE ARGUMENT FOR PASSING THE INSTANT.  "After one second
 // and 100 of 1000 items, nine seconds remain" is a statement about two
 // integers and two floats, and every case below is written that way.
@@ -51,7 +47,7 @@ fn test_there_is_no_estimate_before_there_is_one() [io]
         None    => test.assert(true)
 
     test.case("and the predicate agrees")
-    test.assert(progstate.has_eta(progstate.start(1000, 0.0), 0.5) == false)
+    test.assert(not progstate.has_eta(progstate.start(1000, 0.0), 0.5))
 
     test.case("a spinner never has one, because there is no length")
     let spun = progstate.advance(progstate.start_spinner(0.0), 10, 1.0)
@@ -64,7 +60,7 @@ fn test_a_spinner_is_the_same_type_with_no_length() [io]
     let spun = progstate.start_spinner(0.0)
 
     test.case("no length")
-    test.assert(progstate.has_length(spun) == false)
+    test.assert(not progstate.has_length(spun))
 
     test.case("a bar has one")
     test.assert(progstate.has_length(progstate.start(100, 0.0)))
@@ -114,8 +110,8 @@ fn test_finishing_and_abandoning_are_different_states() [io]
     test.assert(progstate.abandon(half, 2.0).position == 500)
 
     test.case("and neither is running")
-    test.assert(progstate.is_running(progstate.finish(half, 2.0)) == false)
-    test.assert(progstate.is_running(progstate.abandon(half, 2.0)) == false)
+    test.assert(not progstate.is_running(progstate.finish(half, 2.0)))
+    test.assert(not progstate.is_running(progstate.abandon(half, 2.0)))
 
     test.case("while the one before them was")
     test.assert(progstate.is_running(half))
